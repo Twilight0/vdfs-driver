@@ -1625,6 +1625,7 @@ enum vdfs4_mount_options {
 	VDFS4_MOUNT_DMASK,
 	VDFS4_MOUNT_DO_NOT_CHECK_SIGN,
 	VDFS4_MOUNT_DESTROY_LAYOUT,
+	VDFS4_MOUNT_STRIPPED,
 };
 
 #define clear_option(sbi, option)	(sbi->mount_options &= \

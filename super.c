@@ -1381,9 +1381,20 @@ static int vdfs4_check_resize_volume(struct super_block *sb)
 			(bdev_nr_bytes(sb->s_bdev) >> sb->s_blocksize_bits);
 
 	if (sbi->volume_blocks_count > disk_blocks) {
-		VDFS4_ERR("(%s): filesystem bigger than disk:%llu > %llu blocks",
-			  sb->s_id, sbi->volume_blocks_count, disk_blocks);
-		return -EFBIG;
+		if (test_option(sbi, STRIPPED)) {
+			/* Stripped image (e.g. firmware MSD payloads with
+			 * trailing empty blocks trimmed): the on-disk
+			 * volume size legitimately exceeds the device.
+			 * Clamp the in-memory volume size to the device;
+			 * the on-disk exsb value is left unchanged. */
+			VDFS4_NOTICE("(%s): stripped image: filesystem bigger than disk:%llu > %llu blocks, clamping volume size\n",
+				  sb->s_id, sbi->volume_blocks_count, disk_blocks);
+			sbi->volume_blocks_count = disk_blocks;
+		} else {
+			VDFS4_ERR("(%s): filesystem bigger than disk:%llu > %llu blocks",
+				  sb->s_id, sbi->volume_blocks_count, disk_blocks);
+			return -EFBIG;
+		}
 	}
 
 	/* Resize filesystem only on first writable mount */
@@ -2443,6 +2454,7 @@ static void vdfs4_fc_free(struct fs_context *fc)
 enum vdfs4_opt {
 	Opt_dncs,
 	Opt_reformat,
+	Opt_stripped,
 	Opt_count,
 	Opt_fmask,
 	Opt_dmask,
@@ -2451,6 +2463,7 @@ enum vdfs4_opt {
 static const struct fs_parameter_spec vdfs4_param_specs[] = {
 	fsparam_flag("dncs", Opt_dncs),
 	fsparam_flag("reformat", Opt_reformat),
+	fsparam_flag("stripped", Opt_stripped),
 	fsparam_u32("count", Opt_count),
 	fsparam_u32oct("fmask", Opt_fmask),
 	fsparam_u32oct("dmask", Opt_dmask),
@@ -2496,6 +2509,8 @@ static int vdfs4_parse_param(struct fs_context *fc,
 		return vdfs4_append_option(vdfs4_fc, "dncs");
 	case Opt_reformat:
 		return vdfs4_append_option(vdfs4_fc, "reformat");
+	case Opt_stripped:
+		return vdfs4_append_option(vdfs4_fc, "stripped");
 	case Opt_count:
 		snprintf(buf, sizeof(buf), "count=%u", result.uint_32);
 		return vdfs4_append_option(vdfs4_fc, buf);

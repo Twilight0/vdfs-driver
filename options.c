@@ -35,6 +35,7 @@ enum {
 	option_dmask,
 	option_do_not_check_sign,
 	option_destroy_layout,
+	option_stripped,
 	option_error
 };
 
@@ -48,6 +49,7 @@ static const match_table_t tokens = {
 	{option_dmask, "dmask=%o"},
 	{option_do_not_check_sign, "dncs"},
 	{option_destroy_layout, "reformat"},
+	{option_stripped, "stripped"},
 	{option_error, NULL}
 };
 
@@ -123,6 +125,9 @@ int vdfs4_parse_options(struct super_block *sb, char *input)
 		case option_destroy_layout:
 			if (!VDFS4_IS_READONLY(sb))
 				set_option(VDFS4_SB(sb), DESTROY_LAYOUT);
+			break;
+		case option_stripped:
+			set_option(VDFS4_SB(sb), STRIPPED);
 			break;
 		default:
 			return -EINVAL;
