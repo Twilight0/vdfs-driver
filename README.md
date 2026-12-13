@@ -80,7 +80,7 @@ this repo):
 
 ```sh
 sudo dkms add .          # from a checkout of this repo, or
-sudo dkms install vdfs4/3.53.2 -k $(uname -r)
+sudo dkms install vdfs4/3.53.3 -k $(uname -r)
 ```
 
 Arch DKMS package: see `~/Projects/vdfs4-dkms` packaging notes in
@@ -102,7 +102,7 @@ Mount options (see also `vdfs.txt`):
 
 | Option | Meaning |
 |--------|---------|
-| `dncs` | Do not check signature (skip RSA verification of the volume) — **required** for volumes not signed with Samsung's private key, which includes decrypted firmware images. Cannot be combined with `ro` (mount rw, or mount `dncs` and `remount,ro`). |
+| `dncs` | Do not check signature (skip RSA verification of the volume) — **required** for volumes not signed with Samsung's private key, which includes decrypted firmware images. Can be combined with `ro` in this fork (upstream prohibited it in three places; removed — see Changes), so read-only inspection of a canonical image works in one step: `mount -t vdfs -o dncs,stripped,ro`. |
 | `stripped` | Clamp the in-memory volume size to the device size instead of failing with `-EFBIG` when the on-disk volume is bigger than the device — needed for firmware MSD payloads whose trailing empty blocks were trimmed (e.g. a 1,415,577,600-byte volume in a 1,315,102,720-byte image). Combine with `dncs`: `mount -o dncs,stripped`. |
 | `ro` | Read-only mount (without `dncs`) |
 | `novercheck` | Mount without checking driver/on-disk layout versions |
@@ -172,6 +172,14 @@ On top of hsand's base, two fixes were needed for 6.18:
   it is now implemented end-to-end (mount-option bit, legacy token,
   fsconfig spec) and clamps the in-memory volume size to the device
   instead of failing. Mount such images with `-o dncs,stripped`.
+- **`dncs` + read-only allowed.** Upstream prohibited combining
+  `dncs` with read-only in three places (mount-option parser,
+  superblock auth check, remount path), forcing read-write mounts
+  (with on-disk mount-counter writeback) even for pure inspection.
+  Since `dncs` already waives signature verification, read-only
+  state adds no trust assumption; all three prohibitions are
+  removed in this fork so `mount -o dncs,stripped,ro` directly
+  mounts canonical firmware images read-only.
 
 Inherited from hsand's port (present in the base sources): folio
 page-cache conversion (incl. `dirty_folio` writeback), `fs_context`
