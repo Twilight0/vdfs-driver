@@ -38,6 +38,7 @@
 #include <linux/crypto.h>
 #include <linux/random.h>
 #include <linux/fs_context.h>
+#include <linux/fs_parser.h>
 
 #include "vdfs4_layout.h"
 #include "vdfs4.h"
@@ -2439,7 +2440,78 @@ static void vdfs4_fc_free(struct fs_context *fc)
 	}
 }
 
+enum vdfs4_opt {
+	Opt_dncs,
+	Opt_reformat,
+	Opt_count,
+	Opt_fmask,
+	Opt_dmask,
+};
+
+static const struct fs_parameter_spec vdfs4_param_specs[] = {
+	fsparam_flag("dncs", Opt_dncs),
+	fsparam_flag("reformat", Opt_reformat),
+	fsparam_u32("count", Opt_count),
+	fsparam_u32oct("fmask", Opt_fmask),
+	fsparam_u32oct("dmask", Opt_dmask),
+	{}
+};
+
+/*
+ * The fs_context API parses options up front via .parse_param(),
+ * while vdfs4_parse_options() (called from fill_super) understands
+ * the legacy comma-separated string. Bridge the two: fs_parse()
+ * validates/types the values here, and each option is appended to
+ * the raw options string in vdfs4_fc as its legacy token, so all
+ * validation logic remains in exactly one place. Without this,
+ * mount(8)'s fsconfig() path rejects every option (e.g. "dncs")
+ * as unknown before parse_monolithic ever sees it.
+ */
+static int vdfs4_append_option(struct vdfs4_fs_context *fc,
+			       const char *token)
+{
+	char *options;
+
+	options = kasprintf(GFP_KERNEL, "%s%s%s",
+			    fc->options ? fc->options : "",
+			    fc->options ? "," : "", token);
+	if (!options)
+		return -ENOMEM;
+	kfree(fc->options);
+	fc->options = options;
+	return 0;
+}
+
+static int vdfs4_parse_param(struct fs_context *fc,
+			     struct fs_parameter *param)
+{
+	struct vdfs4_fs_context *vdfs4_fc = fc->fs_private;
+	struct fs_parse_result result;
+	char buf[32];
+	int opt;
+
+	opt = fs_parse(fc, vdfs4_param_specs, param, &result);
+	switch (opt) {
+	case Opt_dncs:
+		return vdfs4_append_option(vdfs4_fc, "dncs");
+	case Opt_reformat:
+		return vdfs4_append_option(vdfs4_fc, "reformat");
+	case Opt_count:
+		snprintf(buf, sizeof(buf), "count=%u", result.uint_32);
+		return vdfs4_append_option(vdfs4_fc, buf);
+	case Opt_fmask:
+		snprintf(buf, sizeof(buf), "fmask=%o", result.uint_32);
+		return vdfs4_append_option(vdfs4_fc, buf);
+	case Opt_dmask:
+		snprintf(buf, sizeof(buf), "dmask=%o", result.uint_32);
+		return vdfs4_append_option(vdfs4_fc, buf);
+	default:
+		return opt;
+	}
+}
+
 static const struct fs_context_operations vdfs4_context_ops = {
+	.parse_param		= vdfs4_parse_param,
 	.parse_monolithic	= vdfs4_parse_monolithic,
 	.get_tree		= vdfs4_get_tree,
 	.reconfigure		= vdfs4_reconfigure,
