@@ -114,11 +114,6 @@ int vdfs4_parse_options(struct super_block *sb, char *input)
 			VDFS4_SB(sb)->dmask = (umode_t)option;
 			break;
 		case option_do_not_check_sign:
-			if (sb->s_flags & MS_RDONLY) {
-				VDFS4_WARNING("dncs cannot be used with ro\n");
-				return -EINVAL;
-			}
-
 			set_option(VDFS4_SB(sb), DO_NOT_CHECK_SIGN);
 			set_sbi_flag(VDFS4_SB(sb), DO_NOT_CHECK_SIGN);
 			break;

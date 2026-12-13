@@ -1236,11 +1236,9 @@ static int vdfs4_sb_read(struct super_block *sb, int silent)
 #ifdef CONFIG_VDFS4_AUTHENTICATION
 	if (check_signature)
 		set_sbi_flag(sbi, VOLUME_AUTH);
-	if (!check_signature && esb->read_only) {
-		VDFS4_WARNING("dncs cannot be used with ro image(%s)\n", sb->s_id);
-		ret = -EINVAL;
-		goto err_superblock_copy_unmap;
-	}
+	/* dncs + read-only volume: allowed in this fork (dncs already
+	 * waives signature verification; the volume stays read-only
+	 * via esb->read_only below). */
 #endif
 	if (esb->read_only)
 		sb->s_flags |= MS_RDONLY;
@@ -1839,13 +1837,8 @@ int vdfs4_remount_fs(struct super_block *sb, int *flags, char *data)
 			set_sbi_flag(sbi, EXSB_DIRTY);
 		}
 	} else {
-		/* prohibit ro and dncs together*/
-		if (is_sbi_flag_set(sbi, DO_NOT_CHECK_SIGN)) {
-			VDFS4_WARNING("cannot remount readonly cause of "
-							"dncs flag set\n");
-			ret = -EINVAL;
-			goto exit;
-		}
+		/* dncs + remount-ro: allowed in this fork (see dncs
+		 * handling in vdfs4_parse_options). */
 process_orphan_inodes_error:
 		tree_remount(sbi->catalog_tree, MS_RDONLY);
 		tree_remount(sbi->extents_tree, MS_RDONLY);
