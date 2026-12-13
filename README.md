@@ -80,7 +80,7 @@ this repo):
 
 ```sh
 sudo dkms add .          # from a checkout of this repo, or
-sudo dkms install vdfs4/3.53 -k $(uname -r)
+sudo dkms install vdfs4/3.53.1 -k $(uname -r)
 ```
 
 Arch DKMS package: see `~/Projects/vdfs4-dkms` packaging notes in
@@ -151,6 +151,16 @@ On top of hsand's base, two fixes were needed for 6.18:
   `posix_acl_xattr_size()`, allocate with `kmalloc()`, and handle the
   int return (`<0` error, otherwise byte count) — taking care to
   release the `posix_acl` only after conversion.
+
+- **`super.c` — fs_context parameter spec (`dncs` via `mount(8)`).**
+  The driver registered only `.parse_monolithic`, so the modern
+  `fsconfig()` mount path rejected every option (`mount: fsconfig()
+  failed: vdfs: Unknown parameter 'dncs'`) before the legacy parser
+  ever ran; only the legacy `mount(2)` syscall path worked. Added a
+  `fs_parameter_spec` (`dncs`, `reformat`, `count`, `fmask`,
+  `dmask`) and `.parse_param` that validates via `fs_parse()` and
+  appends the equivalent legacy token to the raw options string, so
+  `vdfs4_parse_options()` remains the single validation point.
 
 Inherited from hsand's port (present in the base sources): folio
 page-cache conversion (incl. `dirty_folio` writeback), `fs_context`
