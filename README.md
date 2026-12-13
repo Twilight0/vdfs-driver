@@ -80,7 +80,7 @@ this repo):
 
 ```sh
 sudo dkms add .          # from a checkout of this repo, or
-sudo dkms install vdfs4/3.53.1 -k $(uname -r)
+sudo dkms install vdfs4/3.53.2 -k $(uname -r)
 ```
 
 Arch DKMS package: see `~/Projects/vdfs4-dkms` packaging notes in
@@ -103,6 +103,7 @@ Mount options (see also `vdfs.txt`):
 | Option | Meaning |
 |--------|---------|
 | `dncs` | Do not check signature (skip RSA verification of the volume) — **required** for volumes not signed with Samsung's private key, which includes decrypted firmware images. Cannot be combined with `ro` (mount rw, or mount `dncs` and `remount,ro`). |
+| `stripped` | Clamp the in-memory volume size to the device size instead of failing with `-EFBIG` when the on-disk volume is bigger than the device — needed for firmware MSD payloads whose trailing empty blocks were trimmed (e.g. a 1,415,577,600-byte volume in a 1,315,102,720-byte image). Combine with `dncs`: `mount -o dncs,stripped`. |
 | `ro` | Read-only mount (without `dncs`) |
 | `novercheck` | Mount without checking driver/on-disk layout versions |
 | `btreecheck` | Run btree consistency check at mount |
@@ -161,6 +162,16 @@ On top of hsand's base, two fixes were needed for 6.18:
   `dmask`) and `.parse_param` that validates via `fs_parse()` and
   appends the equivalent legacy token to the raw options string, so
   `vdfs4_parse_options()` remains the single validation point.
+- **`stripped` mount option implemented.** Decrypted firmware MSD
+  payloads are stripped images: the superblock volume (345,600
+  blocks) is larger than the image file (321,070 blocks) because
+  trailing empty blocks were trimmed for the eMMC partition.
+  `vdfs4_check_resize_volume()` rejected these with `-EFBIG`
+  (`fsconfig() failed: File too large`). The `stripped` option
+  documented in `vdfs.txt` did not exist in this driver generation;
+  it is now implemented end-to-end (mount-option bit, legacy token,
+  fsconfig spec) and clamps the in-memory volume size to the device
+  instead of failing. Mount such images with `-o dncs,stripped`.
 
 Inherited from hsand's port (present in the base sources): folio
 page-cache conversion (incl. `dirty_folio` writeback), `fs_context`
