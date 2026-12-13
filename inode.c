@@ -39,10 +39,12 @@
 #include <linux/uio.h>
 #include <linux/falloc.h>
 #include <linux/posix_acl_xattr.h>
+#include <linux/mount.h>
+#include <linux/namei.h>
 
 #ifdef CONFIG_VDFS4_HW_DECOMPRESS_SUPPORT
 #include <crypto/crypto_wrapper.h>
-#include <mach/hw_decompress.h>
+#include <linux/mmc/hw_decompress_interface.h>
 #endif
 
 #include "vdfs4.h"
@@ -50,7 +52,13 @@
 #include "debug.h"
 #include <trace/events/vdfs4.h>
 #include <linux/vdfs_trace.h>	/* FlashFS : vdfs-trace */
+#include "decomp_trace.h"	/* FlashFS : decomp-trace */
 #include "lock_trace.h"
+#include "iowait_debugger.h"
+
+#ifdef CONFIG_TIZEN_VLOGGER
+#include <linux/vlogger.h>
+#endif
 
 static const uint16_t supported_compressed_layouts[] = {
 	/* current layout */
@@ -70,8 +78,8 @@ static const uint16_t supported_compressed_layouts[] = {
  * @param [in]	nd		Struct with name data
  * @return		Returns 0 on success, errno on failure
  */
-static int vdfs4_create(struct inode *dir, struct dentry *dentry, umode_t mode,
-		bool excl);
+static int vdfs4_create(struct mnt_idmap *idmap, struct inode *dir,
+		struct dentry *dentry, umode_t mode, bool excl);
 
 static int vdfs4_get_block_prep_da(struct inode *inode, sector_t iblock,
 		struct buffer_head *bh_result, int create);
@@ -84,7 +92,8 @@ static int vdfs4_get_block_prep_da(struct inode *inode, sector_t iblock,
  * @return		Returns pointer to newly created inode on success,
  *			errno on failure
  */
-static struct inode *vdfs4_new_inode(struct inode *dir, umode_t mode);
+static struct inode *vdfs4_new_inode(struct mnt_idmap *idmap,
+		struct inode *dir, umode_t mode);
 
 /**
  * @brief		Get root folder.
@@ -108,7 +117,7 @@ struct inode *vdfs4_get_root_inode(struct vdfs4_btree *tree)
 		goto exit;
 	}
 
-	root_inode = vdfs4_get_inode_from_record(record, NULL);
+	root_inode = vdfs4_get_inode_from_record(record, NULL, NULL);
 	vdfs4_release_record((struct vdfs4_btree_gen_record *) record);
 exit:
 	return root_inode;
@@ -137,7 +146,7 @@ static void vdfs4_fill_cattree_record(struct inode *inode,
  */
 static int vdfs4_iterate(struct file *filp, struct dir_context *ctx)
 {
-	struct inode *inode = filp->f_path.dentry->d_inode;
+	struct inode *inode = file_inode(filp);
 	struct vdfs4_sb_info *sbi = inode->i_sb->s_fs_info;
 	__u64 catalog_id = inode->i_ino;
 	int ret = 0;
@@ -274,14 +283,14 @@ static loff_t vdfs4_llseek_dir(struct file *file, loff_t offset, int whence)
 static int vdfs4_dir_fsync(struct file *file, loff_t start,
 						loff_t end, int datasync)
 {
-	struct super_block *sb = file->f_path.dentry->d_sb;
+	struct super_block *sb = file_inode(file)->i_sb;
 	int ret = 0;
 
 	VT_PREPARE_PARAM(vt_data);
 
 	if (!datasync) {
 		VT_FOPS_START(vt_data, vdfs_trace_fops_dir_fsync,
-			      sb->s_bdev->bd_part,file->f_path.dentry->d_inode,
+			      sb->s_bdev->bd_part, file_inode(file),
 			      file);
 		down_read(&sb->s_umount);
 		ret = sync_filesystem(sb);
@@ -306,11 +315,12 @@ struct dentry *vdfs4_lookup(struct inode *dir, struct dentry *dentry,
 	struct super_block *sb = dir->i_sb;
 	struct vdfs4_sb_info *sbi = sb->s_fs_info;
 	struct vdfs4_cattree_record *record;
-	struct inode *inode;
+	struct inode *inode = NULL;
 	struct vdfs4_btree *tree = sbi->catalog_tree;
 	struct dentry *ret = NULL;
 	__u64 catalog_id = dir->i_ino;
-
+	__u64 ino = 0;
+	struct iowait_dbg_info iow_info;
 	VT_PREPARE_PARAM(vt_data);
 
 	if (dentry->d_name.len > VDFS4_FILE_NAME_LEN)
@@ -325,7 +335,8 @@ again:
 		return (struct dentry *)tree;
 	}
 
-	VT_IOPS_START(vt_data, vdfs_trace_iops_lookup, dentry);
+	vdfs4_iowait_debugger_start(&iow_info);
+	VT_IOPS_DENTRY_START(vt_data, vdfs_trace_iops_lookup, dentry);
 	record = vdfs4_cattree_find(tree, catalog_id,
 			dentry->d_name.name, dentry->d_name.len,
 			VDFS4_BNODE_MODE_RO);
@@ -365,10 +376,10 @@ again:
 
 	if (!IS_ERR(record)) {
 		if ((record->key->record_type == VDFS4_CATALOG_ILINK_RECORD) ||
-				WARN_ON(vdfs4_cattree_is_orphan(record)))
+				vdfs4_cattree_is_orphan(record))
 			inode = NULL;
 		else
-			inode = vdfs4_get_inode_from_record(record, dir);
+			inode = vdfs4_get_inode_from_record(record, dir, &ino);
 		vdfs4_release_record((struct vdfs4_btree_gen_record *) record);
 	} else if (record == ERR_PTR(-ENOENT))
 		inode = NULL;
@@ -378,9 +389,16 @@ exit:
 	vdfs4_cattree_r_unlock(sbi);
 	ret = d_splice_alias(inode, dentry);
 	VT_FINISH(vt_data);
+	vdfs4_iowait_debugger_finish(&iow_info, IOWAIT_OPS_LOOKUP, inode);
 
-	if (inode == ERR_PTR(-EAGAIN))
+	if (inode == ERR_PTR(-EAGAIN)) {
+		cond_resched();
+		inode = ilookup(sb, (unsigned long)ino);
+		iput(inode);
+		inode = NULL;
 		goto again;
+	}
+
 	return ret;
 }
 
@@ -431,7 +449,7 @@ again:
 		goto again;
 	}
 
-	inode = vdfs4_get_inode_from_record(record, image_root);
+	inode = vdfs4_get_inode_from_record(record, image_root, NULL);
 exit:
 	iput(image_root);
 	vdfs4_release_record((struct vdfs4_btree_gen_record *)record);
@@ -467,8 +485,7 @@ int vdfs4_get_free_inode(struct vdfs4_sb_info *sbi, ino_t *i_ino,
 {
 	struct page *page = NULL;
 	void *data;
-	__u64 last_used = atomic64_read(&sbi->free_inode_bitmap.last_used);
-	__u64 page_index = last_used;
+	__u64 page_index = atomic64_read(&sbi->free_inode_bitmap.last_used);
 	/* find_from is modulo, page_index is result of div */
 	__u64 find_from = do_div(page_index, VDFS4_BIT_BLKSIZE(PAGE_SIZE,
 			INODE_BITMAP_MAGIC_LEN));
@@ -480,8 +497,8 @@ int vdfs4_get_free_inode(struct vdfs4_sb_info *sbi, ino_t *i_ino,
 			INODE_BITMAP_MAGIC_LEN);
 	int err = 0;
 	int pass = 0;
-	pgoff_t start_page = page_index;
-	pgoff_t total_pages;
+	__u64 start_page = page_index;
+	__u64 total_pages;
 	*i_ino = 0;
 
 	if (count > data_size)
@@ -489,15 +506,17 @@ int vdfs4_get_free_inode(struct vdfs4_sb_info *sbi, ino_t *i_ino,
 		 only within one page*/
 
 	down_read(&sbi->snapshot_info->tables_lock);
-	total_pages = (pgoff_t)VDFS4_LAST_TABLE_INDEX(sbi,
+	total_pages = VDFS4_LAST_TABLE_INDEX(sbi,
 			 VDFS4_FREE_INODE_BITMAP_INO) + 1;
 	up_read(&sbi->snapshot_info->tables_lock);
 
 	while (*i_ino == 0) {
 		unsigned long *addr;
 
+		down_write(&sbi->free_inode_bitmap.inode->i_rwsem);
 		page = vdfs4_read_or_create_page(sbi->free_inode_bitmap.inode,
-				page_index, VDFS4_META_READ);
+				(pgoff_t)page_index, VDFS4_META_READ);
+		up_write(&sbi->free_inode_bitmap.inode->i_rwsem);
 		if (IS_ERR_OR_NULL(page))
 			return PTR_ERR(page);
 		lock_page(page);
@@ -542,7 +561,7 @@ int vdfs4_get_free_inode(struct vdfs4_sb_info *sbi, ino_t *i_ino,
 			/* if it's start page, increase pass counter */
 			else if (page_index == start_page)
 				pass++;
-			id_offset = (__u64)page_index * (pgoff_t)data_size;
+			id_offset = page_index * (pgoff_t)data_size;
 			/* if it's first page, increase the inode generation */
 			if (page_index == 0) {
 				/* for first page we should look up from
@@ -630,13 +649,14 @@ static int vdfs4_unlink(struct inode *dir, struct dentry *dentry)
 			inode->i_ino);
 
 	if (!inode->i_nlink) {
-		VDFS4_ERR("inode #%lu has no links left!", inode->i_ino);
+		VDFS4_ERR("(%s) inode #%lu has no links left!",
+			  sb->s_id, inode->i_ino);
 		return -EFAULT;
 	}
 
-	VT_IOPS_START(vt_data, vdfs_trace_iops_unlink, dentry);
+	VT_IOPS_DENTRY_START(vt_data, vdfs_trace_iops_unlink, dentry);
 	vdfs4_start_transaction(sbi);
-	vdfs4_assert_i_mutex(inode);
+	vdfs4_assert_inode_lock(inode);
 	vdfs4_cattree_w_lock(sbi);
 
 	drop_nlink(inode);
@@ -651,14 +671,14 @@ static int vdfs4_unlink(struct inode *dir, struct dentry *dentry)
 		if (ret)
 			goto exit_inc_nlink;
 	} else if (inode->i_nlink) {
-		VDFS4_ERR("inode #%lu has nlink=%u but it's not a hardlink!",
-				inode->i_ino, inode->i_nlink + 1);
+		VDFS4_ERR("(%s) inode #%lu has nlink=%u but it's not a hardlink!",
+			  sb->s_id, inode->i_ino, inode->i_nlink + 1);
 		ret = -EFAULT;
 		goto exit_inc_nlink;
 	}
 
 	if (inode->i_nlink) {
-		inode->i_ctime = current_time(dir);
+		inode_set_ctime_to_ts(inode, vdfs4_current_time(dir));
 		goto keep;
 	}
 
@@ -667,23 +687,22 @@ static int vdfs4_unlink(struct inode *dir, struct dentry *dentry)
 		goto exit_inc_nlink;
 	ret = __vdfs4_write_inode(sbi, inode);
 	if (ret) {
-		vdfs4_fatal_error(sbi, "fail to update orphan list %d", ret);
-		vdfs4_record_err_dump_disk(sbi, VDFS4_DEBUG_ERR_INODE_UNLINK,
-			dir->i_ino, inode->i_ino, "fail update orphan", NULL, 0);
+		vdfs4_fatal_error(sbi, VDFS4_DEBUG_ERR_INODE_UNLINK,
+			inode->i_ino, "fail to update orphan list %d", ret);
 		goto exit_inc_nlink;
 	}
 keep:
 	mark_inode_dirty(inode);
 	vdfs4_cattree_w_unlock(sbi);
 
-	vdfs4_assert_i_mutex(dir);
+	vdfs4_assert_inode_lock(dir);
 	if (dir->i_size != 0)
 		dir->i_size--;
 	else
 		VDFS4_DEBUG_INO("Files count mismatch");
 
-	dir->i_ctime = current_time(dir);
-	dir->i_mtime = current_time(dir);
+	inode_set_ctime_to_ts(dir, vdfs4_current_time(dir));
+	inode_set_mtime_to_ts(dir, vdfs4_current_time(dir));
 	mark_inode_dirty(dir);
 exit:
 	vdfs4_stop_transaction(sbi);
@@ -770,6 +789,27 @@ exit:
 
 }
 
+static int vdfs4_zeroout_blocks(struct vdfs4_sb_info *sbi,
+				struct vdfs4_extent_info *extent)
+{
+	struct block_device *bdev = sbi->sb->s_bdev;
+	unsigned int log_sects_per_block = sbi->log_block_size - SECTOR_SHIFT;
+	unsigned int flags = 0;
+	sector_t sector, nr_sects;
+	int ret;
+
+	sector = extent->first_block << log_sects_per_block;
+	nr_sects = extent->block_count << log_sects_per_block;
+
+	/* if size is under 2MiB, try to write explicit zeroes */
+	if (nr_sects <= ((sector_t)(2 * 1024 * 1024) >> SECTOR_SHIFT))
+		flags = BLKDEV_ZERO_NOFALLBACK;
+
+	ret = blkdev_issue_zeroout(bdev, sector, nr_sects, GFP_NOFS, flags);
+
+	return ret;
+}
+
 /**
  * @brief			Add allocated space into the fork or the exttree
  * @param [in]	inode_info	Pointer to inode_info structure.
@@ -795,6 +835,15 @@ static int insert_extent(struct vdfs4_inode_info *inode_info,
 
 	/* try to expand extent in vdfs4_inode_info fork by new extent*/
 	sector_t last_iblock, last_extent_block;
+
+	/*
+	 * At first, erase blocks
+	 */
+	if (do_erase) {
+		ret = vdfs4_zeroout_blocks(sbi, extent);
+		if (ret)
+			goto exit;
+	}
 
 	if (fork->used_extents == 0) {
 		fork->used_extents++;
@@ -871,23 +920,6 @@ insert_in_fork:
 	}
 
 update_on_disk_layout:
-	/*
-	 * erase blocks
-	 */
-	if (do_erase) {
-		unsigned int sector_cnt_in_blk;
-		sector_cnt_in_blk = sbi->log_block_size - SECTOR_SIZE_SHIFT;
-		ret = blkdev_issue_discard(sbi->sb->s_bdev,
-			extent->first_block << sector_cnt_in_blk,
-			extent->block_count << sector_cnt_in_blk,
-			GFP_NOFS, BLKDEV_DISCARD_SECURE);
-		if (ret)
-			ret = blkdev_issue_zeroout(sbi->sb->s_bdev,
-				extent->first_block << sector_cnt_in_blk,
-				extent->block_count << sector_cnt_in_blk,
-				GFP_NOFS, 0);
-	}
-
 	/*
 	 * update inode and sb info
 	 */
@@ -1002,10 +1034,10 @@ done:
 	max_blocks = extent.block_count - (__u32)(iblock - extent.iblock);
 	VDFS4_BUG_ON(res_block > extent.first_block + extent.block_count, sbi);
 
-	if (res_block > (sector_t)(sb->s_bdev->bd_inode->i_size >>
+	if (res_block > (sector_t)(bdev_nr_bytes(sb->s_bdev) >>
 				sbi->block_size_shift)) {
 		if (!is_sbi_flag_set(sbi, IS_MOUNT_FINISHED)) {
-			VDFS4_ERR("Block beyond block bound requested");
+			VDFS4_ERR("(%s) Block beyond block bound requested", sb->s_id);
 			err = -EFAULT;
 			goto exit;
 		} else {
@@ -1105,10 +1137,10 @@ done:
 	max_blocks = extent.block_count - (u32)(iblock - extent.iblock);
 	VDFS4_BUG_ON(res_block > extent.first_block + extent.block_count, sbi);
 
-	if (res_block > (sector_t)(sb->s_bdev->bd_inode->i_size >>
+	if (res_block > (sector_t)(bdev_nr_bytes(sb->s_bdev) >>
 				sbi->block_size_shift)) {
 		if (!is_sbi_flag_set(sbi, IS_MOUNT_FINISHED)) {
-			VDFS4_ERR("Block beyond block bound requested");
+			VDFS4_ERR("(%s) Block beyond block bound requested", sb->s_id);
 			err = -EFAULT;
 			goto exit;
 		} else {
@@ -1126,7 +1158,9 @@ done:
 	return 0;
 exit:
 	if (err && create && (fsm_flags & VDFS4_FSM_ALLOC_DELAYED))
-		vdfs4_fatal_error(sbi, "delayed allocation failed for "
+		vdfs4_fatal_error(sbi, VDFS4_DEBUG_ERR_DELAYED_ALLOCATION,
+				inode->i_ino,
+				"delayed allocation failed for "
 				"inode #%lu: %d", inode->i_ino, err);
 	return err;
 }
@@ -1138,14 +1172,14 @@ void vdfs4_save_profiling_log(struct vdfs4_sb_info *sbi,
 	struct vdfs4_prof_data prof_data;
 	const char *pname = CONFIG_VDFS4_SQUEEZE_PROFILING_PARTITION;
 
-	if (VDFS4_IS_READONLY(sbi->sb) ||
-		(strncmp(sbi->sb->s_id, pname, strlen(pname))))
+	if (!VDFS4_IS_READONLY(sbi->sb))
 		return;
 
-	prof_data.stamp = vdfs4_encode_time(CURRENT_TIME);
+	if (strncmp(sbi->sb->s_id, pname, strlen(pname)))
+		return;
+
 	prof_data.ino = (__u32)ino;
 	prof_data.block = (__u32)iblock;
-	prof_data.count = (__u32)blk_cnt;
 
 	kfifo_in_locked(&sbi->prof_fifo, &prof_data, sizeof(prof_data),
 			&sbi->prof_lock);
@@ -1185,32 +1219,15 @@ int vdfs4_get_block_da(struct inode *inode, sector_t iblock,
 					VDFS4_FSM_ALLOC_DELAYED);
 }
 
-/**
- * @brief					This is a special get_block_t callback
- *							which is used by vdfs4_writepage().
- *							This function will be not called in normal.
- * @param [in]         inode           Pointer to inode structure.
- * @param [in]         iblock          Requested logical block number.
- * @param [in, out]    bh_result       Pointer to buffer_head.
- * @param [in]         create          "Expand file allowed" flag.
- * @return                     0 on success, or error code
- */
-static int vdfs4_get_block_bug(struct inode *inode, sector_t iblock,
-	struct buffer_head *bh_result, int create)
+static bool vdfs4_release_folio(struct folio *folio, gfp_t gfp_mask)
 {
-	VDFS4_BUG(VDFS4_SB(inode->i_sb));
-	return 0;
-}
+	if (!folio_buffers(folio))
+		return false;
 
-static int vdfs4_releasepage(struct page *page, gfp_t gfp_mask)
-{
-	if (!page_has_buffers(page))
-		return 0;
+	if (buffer_delay(folio_buffers(folio)))
+		return false;
 
-	if (buffer_delay(page_buffers(page)))
-		return 0;
-
-	return try_to_free_buffers(page);
+	return try_to_free_buffers(folio);
 }
 
 #ifdef CONFIG_VDFS4_AUTHENTICATION
@@ -1226,9 +1243,15 @@ static int vdfs4_access_remote_vm(struct mm_struct *mm,
 		void *maddr;
 		struct page *page = NULL;
 
-		ret = get_user_pages(NULL, mm, addr, 1,
-				0, 1, &page, &vma);
+		ret = get_user_pages(addr, 1,
+				FOLL_GET | FOLL_FORCE, &page);
 		if (ret > 0) {
+			vma = vma_lookup(mm, addr);
+			if (!vma) {
+				put_page(page);
+				break;
+			}
+
 			bytes = len;
 			offset = addr & (PAGE_SIZE-1);
 			if (bytes > (int)PAGE_SIZE - offset)
@@ -1249,14 +1272,20 @@ static int vdfs4_access_remote_vm(struct mm_struct *mm,
 	return (char *)buf - (char *)old_buf;
 }
 
-static unsigned int get_pid_cmdline(struct mm_struct *mm, char *buffer)
+static unsigned long get_pid_cmdline(struct mm_struct *mm, char *buffer)
 {
-	unsigned int res = 0, len = mm->arg_end - mm->arg_start;
+	int ret;
+	unsigned long res = 0;
+	unsigned long len = mm->arg_end - mm->arg_start;
 
 	if (len > PAGE_SIZE)
 		len = PAGE_SIZE;
-	res = (unsigned int)vdfs4_access_remote_vm(mm,
-			mm->arg_start, buffer, (int)len);
+
+	ret = vdfs4_access_remote_vm(mm, mm->arg_start, buffer, (int)len);
+	if (ret <= 0)
+		return 0;
+
+	res = (unsigned long)ret;
 
 	if (res > 0 && buffer[res-1] != '\0' && len < PAGE_SIZE) {
 		len = strnlen(buffer, res);
@@ -1266,7 +1295,7 @@ static unsigned int get_pid_cmdline(struct mm_struct *mm, char *buffer)
 			len = mm->env_end - mm->env_start;
 			if (len > PAGE_SIZE - res)
 				len = PAGE_SIZE - res;
-			res += (unsigned int)
+			res += (unsigned long)
 				vdfs4_access_remote_vm(mm, mm->env_start,
 					buffer+res, (int)len);
 			res = strnlen(buffer, res);
@@ -1294,28 +1323,25 @@ static int current_reads_only_authenticated(struct inode *inode, bool mm_locked)
 		return ret;
 
 	if (!mm_locked)
-		down_read(&mm->mmap_sem);
+		mmap_read_lock(mm);
 	if (mm->exe_file) {
-		struct inode *caller = mm->exe_file->f_path.dentry->d_inode;
+		struct inode *caller = file_inode(mm->exe_file);
 
 		ret = !memcmp(&caller->i_sb->s_magic, VDFS4_SB_SIGNATURE,
 			sizeof(VDFS4_SB_SIGNATURE) - 1) &&
 			is_vdfs4_inode_flag_set(caller, VDFS4_READ_ONLY_AUTH);
 		if (ret) {
-#ifdef CONFIG_VDFS4_DEBUG_AUTHENTICATION
+#ifdef CONFIG_VDFS4_DEBUG_AUTHENTICAION
 			if (!VDFS4_I(inode)->informed_about_fail_read) {
 #endif
-			unsigned int len;
+			unsigned long len;
 			char *buffer = kzalloc(PAGE_SIZE, GFP_NOFS);
 
-			VDFS4_ERR("mmap is not permited for:"
-					" ino - %lu: name -%s, pid - %d,"
-					" Can't read "
-					"non-auth data from ino - %lu,"
-					" name - %s ",
-					caller->i_ino, VDFS4_I(caller)->name,
-					task_pid_nr(task),
-					inode->i_ino, VDFS4_I(inode)->name);
+			VDFS4_ERR("(%s) mmap is not permited for: ino - %lu: name -%s, pid - %d, Can't read non-auth data from ino - %lu, name - %s ",
+				  get_sid_from_inode(inode),
+				  caller->i_ino, VDFS4_I(caller)->name,
+				  task_pid_nr(task),
+				  inode->i_ino, VDFS4_I(inode)->name);
 			if (!buffer)
 				goto out;
 			len = get_pid_cmdline(mm, buffer);
@@ -1330,13 +1356,13 @@ static int current_reads_only_authenticated(struct inode *inode, bool mm_locked)
 			}
 			kfree(buffer);
 		}
-#ifdef CONFIG_VDFS4_DEBUG_AUTHENTICATION
+#ifdef CONFIG_VDFS4_DEBUG_AUTHENTICAION
 		}
 #endif
 	}
 out:
 	if (!mm_locked)
-		up_read(&mm->mmap_sem);
+		mmap_read_unlock(mm);
 
 	mmput(mm);
 
@@ -1345,19 +1371,185 @@ out:
 #endif
 
 /**
+ * @brief		Read page from inline data area in meta.
+ * @param [in]	file	Pointer to file structure
+ * @param [out]	page	Pointer to page structure
+ * @return		Returns error codes
+ */
+static int vdfs4_readpage_inline_data(struct file *file, struct page *page)
+{
+	struct inode *inode = page->mapping->host;
+	struct vdfs4_inode_info *inode_info = VDFS4_I(inode);
+	void *kaddr;
+	size_t len;
+
+	BUG_ON(!PageLocked(page));
+	BUG_ON(!vdfs4_is_inline_data_inode(inode));
+
+	len = i_size_read(inode);
+
+	kaddr = kmap_atomic(page);
+	memcpy(kaddr, inode_info->inline_data, len);
+	flush_dcache_page(page);
+	kunmap_atomic(kaddr);
+
+	SetPageUptodate(page);
+	zero_user_segment(page, len, PAGE_SIZE);
+	unlock_page(page);
+
+	return 0;
+}
+
+static int vdfs4_read_folio_inline_data(struct file *file,
+		struct folio *folio)
+{
+	return vdfs4_readpage_inline_data(file, &folio->page);
+}
+
+/**
+ * @brief		Read and decompress page from inline data area in meta.
+ * @param [in]	file	Pointer to file structure
+ * @param [out]	page	Pointer to page structure
+ * @return		Returns error codes
+ */
+static int vdfs4_readpage_comp_inline_data(struct file *file, struct page *page)
+{
+	int ret = 0;
+	struct inode *inode = page->mapping->host;
+	struct vdfs4_inode_info *inode_info = VDFS4_I(inode);
+	struct vdfs4_comp_inline_data_info *comp_info =
+				&inode_info->comp_inline_data_info;
+	struct page **pages = NULL;
+	bool *pages_scratch = NULL;
+	void *dst = NULL;
+	unsigned long pages_count, i;
+	size_t len;
+
+	comp_info = &inode_info->comp_inline_data_info;
+
+	BUG_ON(!PageLocked(page));
+	BUG_ON(!vdfs4_is_comp_inline_data_inode(inode));
+
+	len = i_size_read(inode);
+
+	pages_count = DIV_ROUND_UP(len, PAGE_SIZE);
+
+	if (page_folio(page)->index >= pages_count) {
+		/* outside inode->i_size */
+		clear_highpage(page);
+		SetPageUptodate(page);
+		unlock_page(page);
+		return 0;
+	}
+
+	/* prepare pagecache */
+	pages = kzalloc(pages_count * sizeof(struct page *), GFP_NOFS);
+	pages_scratch = kzalloc(pages_count * sizeof(bool), GFP_NOFS);
+	if (!pages || !pages_scratch) {
+		kfree(pages);
+		kfree(pages_scratch);
+		return -ENOMEM;
+	}
+
+	for (i = 0; i < pages_count; i++) {
+		if ((pgoff_t)i == page_folio(page)->index) {
+			pages[i] = page;
+			get_page(page);
+			continue;
+		}
+
+		/*
+		 * The other pages making up this inline-compressed file
+		 * might be later folios in an outer readahead batch that
+		 * the VFS has already locked and is waiting on us to get
+		 * back to - grab_cache_page_nowait() is documented safe to
+		 * call while holding another page's lock. Fall back to a
+		 * scratch page if the real slot isn't immediately
+		 * available; we just don't get to cache that one this time.
+		 */
+		pages[i] = grab_cache_page_nowait(inode->i_mapping, (pgoff_t)i);
+		if (!pages[i]) {
+			pages[i] = alloc_page(GFP_NOFS | __GFP_HIGHMEM);
+			if (pages[i]) {
+				lock_page(pages[i]);
+				pages_scratch[i] = true;
+			}
+		}
+		if (!pages[i]) {
+			while (i-- > 0)
+				vdfs4_release_unpacked_page(pages[i],
+						pages_scratch[i], false);
+
+			VDFS4_WARNING("(NOMEM)(%s) cannot alloc page for comp inline\n",
+				      get_sid_from_inode(inode));
+			ret = -ENOMEM;
+			goto exit;
+		}
+	}
+
+	/* Sombody already read it for us */
+	if (PageUptodate(page)) {
+		for (i = 0; i < pages_count; i++)
+			vdfs4_release_unpacked_page(pages[i], pages_scratch[i],
+					false);
+
+		ret = 0;
+		goto exit;
+	}
+
+	dst = vdfs4_vm_map_ram(pages, pages_count, -1, PAGE_KERNEL);
+	if (!dst) {
+		ret = -ENOMEM;
+		VDFS4_ERR("(%s) cannot alloc vm_map for compressed inline data",
+			  get_sid_from_inode(inode));
+		goto exit_unlock_page;
+	}
+
+	/* decompress data */
+	memset(dst, 0x0, pages_count * PAGE_SIZE);
+	ret = comp_info->decomp_fn(comp_info->data, dst, 0,
+				   comp_info->comp_size,
+				   pages_count << PAGE_SHIFT);
+	if (ret)
+		VDFS4_ERR("(%s) failed to decompress inline data",
+			  get_sid_from_inode(inode));
+
+	vm_unmap_ram(dst, pages_count);
+
+exit_unlock_page:
+	if (!ret)
+		flush_dcache_page(page);
+	for (i = 0; i < pages_count; i++)
+		vdfs4_release_unpacked_page(pages[i], pages_scratch[i], !ret);
+
+exit:
+	kfree(pages);
+	kfree(pages_scratch);
+
+	return ret;
+}
+
+static int vdfs4_read_folio_comp_inline_data(struct file *file,
+		struct folio *folio)
+{
+	return vdfs4_readpage_comp_inline_data(file, &folio->page);
+}
+
+/**
  * @brief		Read page function.
  * @param [in]	file	Pointer to file structure
  * @param [out]	page	Pointer to page structure
  * @return		Returns error codes
  */
-static int vdfs4_readpage(struct file *file, struct page *page)
+static int vdfs4_read_folio(struct file *file, struct folio *folio)
 {
 	int ret;
 
 	VT_PREPARE_PARAM(vt_data);
 	VT_AOPS_START(vt_data, vdfs_trace_aops_readpage,
-		      page->mapping->host, file, page->index, 1, AOPS_SYNC);
-	ret = mpage_readpage(page, vdfs4_get_block);
+		      folio->mapping->host, file, folio->index, 1, AOPS_SYNC);
+	ret = mpage_read_folio(folio, vdfs4_get_block);
+
 	VT_FINISH(vt_data);
 	return ret;
 }
@@ -1366,10 +1558,10 @@ static int vdfs4_readpage(struct file *file, struct page *page)
 /**
  * @brief		Read page function.
  * @param [in]	file	Pointer to file structure
- * @param [out]	page	Pointer to page structure
+ * @param [out]	folio	Pointer to folio structure
  * @return		Returns error codes
  */
-static int vdfs4_readpage_special(struct file *file, struct page *page)
+static int vdfs4_read_folio_special(struct file *file, struct folio *folio)
 {
 	VDFS4_BUG(NULL);
 }
@@ -1382,39 +1574,17 @@ static int vdfs4_readpage_special(struct file *file, struct page *page)
  * param [in]	nr_pages	Number of pages
  * @return			Returns error codes
  */
-
-#if (LINUX_VERSION_CODE < KERNEL_VERSION(5,8,0))
-static int vdfs4_readpages(struct file *file, struct address_space *mapping,
-		struct list_head *pages, unsigned nr_pages)
-{
-	int ret;
-#else
 static void vdfs4_readahead(struct readahead_control *rac)
 {
-#endif
-
-	#define list_to_page(head) (list_entry((head)->prev, struct page, lru))
-#ifdef CONFIG_VDFS4_TRACE
-	struct page *page = list_to_page(pages);
-#endif
-
 	VT_PREPARE_PARAM(vt_data);
 	VT_AOPS_START(vt_data, vdfs_trace_aops_readpages,
-		      mapping->host, file, page->index, nr_pages, AOPS_SYNC);
-#if (LINUX_VERSION_CODE < KERNEL_VERSION(5,8,0))
-	ret = mpage_readpages(mapping, pages, nr_pages, vdfs4_get_block);
-#else
+		      rac->mapping->host, rac->file,
+		      readahead_index(rac), readahead_count(rac), AOPS_SYNC);
 	mpage_readahead(rac, vdfs4_get_block);
-#endif
 	VT_FINISH(vt_data);
-#if (LINUX_VERSION_CODE < KERNEL_VERSION(5,8,0))
-	return ret;
-#endif
 }
 
-static int vdfs4_readpages_special(struct file *file,
-		struct address_space *mapping, struct list_head *pages,
-		unsigned nr_pages)
+static void vdfs4_readahead_special(struct readahead_control *rac)
 {
 	VDFS4_BUG(NULL);
 }
@@ -1422,19 +1592,8 @@ static int vdfs4_readpages_special(struct file *file,
 static enum compr_type get_comprtype_by_descr(
 		struct vdfs4_comp_file_descr *descr)
 {
-	if (!memcmp(descr->magic + 1, VDFS4_COMPR_LZO_FILE_DESCR_MAGIC,
-			sizeof(descr->magic) - 1))
-		return VDFS4_COMPR_LZO;
-
-	if (!memcmp(descr->magic + 1, VDFS4_COMPR_ZIP_FILE_DESCR_MAGIC,
-			sizeof(descr->magic) - 1))
-		return VDFS4_COMPR_ZLIB;
-
-	if (!memcmp(descr->magic + 1, VDFS4_COMPR_GZIP_FILE_DESCR_MAGIC,
-			sizeof(descr->magic) - 1))
-		return VDFS4_COMPR_GZIP;
-
-	return -EINVAL;
+	return vdfs4_get_comprtype_by_magic(descr->magic + 1,
+					    sizeof(descr->magic) - 1);
 }
 
 static int get_file_descr_length(struct vdfs4_comp_file_descr *descr)
@@ -1451,6 +1610,82 @@ static int get_file_descr_length(struct vdfs4_comp_file_descr *descr)
 	}
 }
 
+#ifdef CONFIG_VDFS4_SQUEEZE
+static int get_file_descriptor(struct vdfs4_inode_info *inode_i,
+		struct vdfs4_comp_file_descr *descr)
+{
+	void *data;
+	pgoff_t page_idx;
+	int pos;
+	loff_t descr_offset;
+	int ret = 0;
+	struct page **pages;
+	loff_t cext_offset;
+	int cext_page_idx, total_page_cnt, read_page_cnt;
+
+	if (inode_i->fbc->comp_size < sizeof(*descr))
+		return -EINVAL;
+	descr_offset = inode_i->fbc->comp_size - sizeof(*descr);
+	page_idx = (pgoff_t)(descr_offset >> PAGE_SHIFT);
+	pos = descr_offset & (PAGE_SIZE - 1);
+
+	cext_offset = descr_offset - (((descr_offset + PAGE_SIZE - 1) >> PAGE_SHIFT) *
+		sizeof(struct vdfs4_comp_extent));
+	cext_page_idx = (pgoff_t)(cext_offset >> PAGE_SHIFT);
+	total_page_cnt = (inode_i->fbc->comp_size + PAGE_SIZE - 1) >> PAGE_SHIFT;
+	read_page_cnt = total_page_cnt - cext_page_idx;
+
+	pages = kzalloc(read_page_cnt * sizeof(struct page *), GFP_NOFS);
+	ret = vdfs4_read_comp_pages(&inode_i->vfs_inode, cext_page_idx,
+				    read_page_cnt, pages, VDFS4_FBASED_READ_M);
+	if (ret) {
+		kfree(pages);
+		return ret;
+	}
+
+	if (PAGE_SIZE - (descr_offset -
+			((descr_offset >> PAGE_SHIFT)
+			<< PAGE_SHIFT)) < sizeof(*descr)) {
+		data = vdfs4_vmap(&pages[read_page_cnt - 2], 2, VM_MAP, PAGE_KERNEL);
+		if (!data) {
+			ret = -ENOMEM;
+			goto err;
+		}
+		memcpy(descr, (char *)data + pos, sizeof(*descr));
+		vunmap(data);
+	} else {
+		data = kmap_atomic(pages[read_page_cnt - 1]);
+		memcpy(descr, (char *)data + pos, sizeof(*descr));
+		kunmap_atomic(data);
+	}
+
+	if (le16_to_cpu(descr->layout_version) ==
+			VDFS4_COMPR_LAYOUT_VER_05) {
+#ifdef CONFIG_VDFS4_ALLOW_LEGACY_SIGN
+		descr->sign_type = VDFS4_SIGN_RSA1024;
+#else
+		descr->sign_type = VDFS4_SIGN_MAX;
+		ret = -EPERM;
+		goto err;
+#endif
+	}
+
+err:
+	for (page_idx = 0; page_idx < read_page_cnt; page_idx++) {
+		if (pages[page_idx]) {
+			if (ret && ret != -ENOMEM) {
+				lock_page(pages[page_idx]);
+				ClearPageChecked(pages[page_idx]);
+				unlock_page(pages[page_idx]);
+			}
+			mark_page_accessed(pages[page_idx]);
+			put_page(pages[page_idx]);
+		}
+	}
+	kfree(pages);
+	return ret;
+}
+#else
 static int vdfs4_file_descriptor_verify(struct vdfs4_inode_info *inode_i,
 		struct vdfs4_comp_file_descr *descr)
 {
@@ -1479,7 +1714,7 @@ static int vdfs4_file_descriptor_verify(struct vdfs4_inode_info *inode_i,
 	case VDFS4_MD5_AUTH:
 		break;
 	default:
-		VDFS4_ERR("Wrong descriptor magic start %c "
+		VDFS4_ERR("Wrong descriptor magic start 0x%02x "
 			"in compressed file %s",
 			descr->magic[0], INODEI_NAME(inode_i));
 		ret = -EINVAL;
@@ -1491,12 +1726,13 @@ static int vdfs4_file_descriptor_verify(struct vdfs4_inode_info *inode_i,
 	case VDFS4_COMPR_ZLIB:
 	case VDFS4_COMPR_GZIP:
 	case VDFS4_COMPR_LZO:
+	case VDFS4_COMPR_ZSTD:
 		break;
 	default:
-		VDFS4_ERR("Wrong descriptor magic (%.*s) "
+		VDFS4_ERR("Wrong descriptor magic (0x%02x%02x%02x%02x) "
 				"in compressed file %s",
-			(int)sizeof(descr->magic), descr->magic,
-			INODEI_NAME(inode_i));
+			descr->magic[0], descr->magic[1], descr->magic[2],
+			descr->magic[3], INODEI_NAME(inode_i));
 		ret = -EOPNOTSUPP;
 		goto err;
 	}
@@ -1577,6 +1813,7 @@ err:
 	}
 	return ret;
 }
+#endif
 
 /**
  * @brief		Write pages.
@@ -1584,53 +1821,21 @@ err:
  * @param [in]	wbc		Write back control array
  * @return		Returns error codes
  */
-static int vdfs4_writepage(struct page *page, struct writeback_control *wbc)
-{
-	struct inode *inode = page->mapping->host;
-	struct buffer_head *bh;
-	int ret = 0;
-
-	VT_PREPARE_PARAM(vt_data);
-
-	VDFS4_BUG_ON(inode->i_ino <= VDFS4_LSFILE, VDFS4_SB(inode->i_sb));
-
-	if (!page_has_buffers(page))
-		goto redirty_page;
-
-	bh = page_buffers(page);
-	if ((!buffer_mapped(bh) || buffer_delay(bh)) && buffer_dirty(bh))
-		goto redirty_page;
-
-	VT_AOPS_START(vt_data, vdfs_trace_aops_writepage,
-		      page->mapping->host, NULL, 0, wbc->nr_to_write,
-		      wbc->sync_mode);
-	ret = block_write_full_page(page, vdfs4_get_block_bug, wbc);
-#ifdef CONFIG_VDFS4_DEBUG
-	if (ret)
-		VDFS4_ERR("err = %d, ino#%lu name=%s, page index: %lu, "
-				" wbc->sync_mode = %d", ret, inode->i_ino,
-				VDFS4_I(inode)->name, page->index,
-				wbc->sync_mode);
-#endif
-	VT_FINISH(vt_data);
-	return ret;
-redirty_page:
-	redirty_page_for_writepage(wbc, page);
-	unlock_page(page);
-	return 0;
-}
-
 static int vdfs4_readpage_tuned_sw(struct file *file, struct page *page)
 {
-	int ret = 0, i;
+	int ret = 0, decomp_idx = -1, i;
 	struct page **chunk_pages = NULL;
 	struct vdfs4_comp_extent_info cext;
 	struct inode *inode = page->mapping->host;
 	struct vdfs4_inode_info *inode_i = VDFS4_I(inode);
-	pgoff_t index = page->index & ~((1lu << (inode_i->fbc->log_chunk_size -
+	pgoff_t index = page_folio(page)->index & ~((1lu << (inode_i->fbc->log_chunk_size -
 					(unsigned long)PAGE_SHIFT)) - 1lu);
+#ifdef CONFIG_VDFS4_SQUEEZE
+	int pages_count = 64;
+#else
 	int pages_count = (1 << (inode_i->fbc->log_chunk_size -
 			PAGE_SHIFT)) + 1;
+#endif
 	VT_PREPARE_PARAM(vt_data);
 
 	chunk_pages = kzalloc(sizeof(struct page *) * pages_count, GFP_NOFS);
@@ -1641,7 +1846,7 @@ static int vdfs4_readpage_tuned_sw(struct file *file, struct page *page)
 		goto exit;
 	}
 
-	if (page->index >= ((i_size_read(inode) + PAGE_SIZE - 1) >>
+	if (page_folio(page)->index >= ((i_size_read(inode) + PAGE_SIZE - 1) >>
 					PAGE_SHIFT)) {
 		/* outside inode->i_size */
 		clear_highpage(page);
@@ -1652,13 +1857,38 @@ static int vdfs4_readpage_tuned_sw(struct file *file, struct page *page)
 	VT_START(vt_data);
 
 	unlock_page(page);
+
+	/* start trace decomp */
+	decomp_idx = trace_decomp_start(inode, TRACE_SW_DECOMP);
+
 	/* read input data (read chunk from disk) */
+#ifdef CONFIG_VDFS4_SQUEEZE
+	ret = vdfs4_read_chunk(page, chunk_pages, &cext, pages_count);
+#else
 	ret = vdfs4_read_chunk(page, chunk_pages, &cext);
+#endif
 	if (ret < 0) {
 		VT_DECOMP_FINISH(vt_data, vdfs_trace_decomp_sw, NULL,
 				 0, 0, 0, 1/*canceled*/, 0);
 		goto exit;
 	}
+
+	trace_decomp_mid(decomp_idx, inode);
+
+#ifdef CONFIG_VDFS4_SQUEEZE
+	for (i = 0; i < pages_count; i++) {
+		if (!chunk_pages[i])
+			continue;
+
+		if (ret) {
+			lock_page(chunk_pages[i]);
+			ClearPageUptodate(chunk_pages[i]);
+			unlock_page(chunk_pages[i]);
+		} else
+			mark_page_accessed(chunk_pages[i]);
+		put_page(chunk_pages[i]);
+	}
+#else
 	ret = vdfs4_auth_decompress_sw(page->mapping->host, chunk_pages, index,
 			&cext, page);
 
@@ -1671,128 +1901,24 @@ static int vdfs4_readpage_tuned_sw(struct file *file, struct page *page)
 			mark_page_accessed(chunk_pages[i]);
 		put_page(chunk_pages[i]);
 	}
+#endif
+
 	VT_DECOMP_FINISH(vt_data, vdfs_trace_decomp_sw, inode,
 			 (cext.start_block << PAGE_SHIFT) + cext.offset,
 			 cext.len_bytes,!!(inode_i->fbc->hash_fn),
 			 !!(ret), (cext.flags&VDFS4_CHUNK_FLAG_UNCOMPR));
 exit:
+	/* finish trace decomp */
+	trace_decomp_finish(decomp_idx, inode,
+			(int)(index >> (inode_i->fbc->log_chunk_size - PAGE_SHIFT)),
+			cext.len_bytes, TRACE_SW_DECOMP, ret,
+			cext.flags & VDFS4_CHUNK_FLAG_UNCOMPR);
+
 	kfree(chunk_pages);
 	return ret;
 }
 
 #ifdef CONFIG_VDFS4_HW_DECOMPRESS_SUPPORT
-#ifdef CONFIG_VDFS4_SQUEEZE
-static int vdfs4_readpage_tuned_hw_generic(struct file *file, struct page *page)
-{
-	int ret = 0;
-	struct inode *inode = page->mapping->host;
-	struct vdfs4_inode_info *inode_i = VDFS4_I(inode);
-	unsigned file_size_pg = ((i_size_read(inode) + PAGE_SIZE - 1) >>
-					PAGE_SHIFT);
-
-	if (page->index >= file_size_pg) {
-		clear_highpage(page);
-		SetPageUptodate(page);
-		unlock_page(page);
-		return 0;
-	}
-
-	if (inode_i->fbc->force_path == FORCE_SW)
-		goto sw;
-
-	/* We must lock all pages in the chunk one by one from the beginning,
-	 * otherwise we might deadlock with concurrent read of other page. */
-	unlock_page(page);
-
-	ret = inode_i->fbc->hw_fn(inode, page);
-	if (ret) {
-		/* HW decompression/auth has failed, try software one */
-		lock_page(page);
-sw:
-		ret = vdfs4_readpage_tuned_sw(file, page);
-	}
-	return ret;
-
-}
-
-static int vdfs4_readpage_tuned_hw(struct file *file, struct page *page)
-{
-	int ret;
-	struct inode *inode = page->mapping->host;
-	struct vdfs4_inode_info *inode_i = VDFS4_I(inode);
-	unsigned file_size_pg = ((i_size_read(inode) + PAGE_SIZE - 1) >>
-						PAGE_SHIFT);
-	VT_PREPARE_PARAM(vt_data);
-
-	VT_AOPS_START(vt_data, vdfs_trace_aops_tuned_chunk,
-		      page->mapping->host, file, 0, 0, AOPS_SYNC);
-	ret = vdfs4_readpage_tuned_hw_generic(file, page);
-	if (ret)
-		goto out;
-
-	if (is_vdfs4_inode_flag_set(inode, VDFS4_PROFILED_FILE)) {
-		struct page *ra_pg;
-		unsigned cur_chunk_idx = (int)(page->index >>
-			(inode_i->fbc->log_chunk_size - PAGE_SHIFT));
-		unsigned next_chunk_idx, next_pg;
-
-		if (inode_i->sci[cur_chunk_idx].order == VDFS4_COMPR_NON_SQUEEZE)
-			next_chunk_idx = cur_chunk_idx + 1;
-		else {
-			struct list_head *ptr, *next;
-			struct vdfs4_squeeze_chunk_info *entry;
-			unsigned i = 0;
-
-			spin_lock(&inode_i->to_read_lock);
-			if (list_empty(&inode_i->to_read_list)) {
-				/* every profiled chunk was read already */
-				spin_unlock(&inode_i->to_read_lock);
-				goto out;
-			}
-
-			list_for_each_safe(ptr, next, &inode_i->to_read_list) {
-				entry = list_entry(ptr, struct vdfs4_squeeze_chunk_info,
-								list);
-
-				if (entry->order == cur_chunk_idx)
-					list_del(&entry->list);
-			}
-
-			if (list_empty(&inode_i->to_read_list)) {
-				spin_unlock(&inode_i->to_read_lock);
-				goto out;
-			}
-
-			entry = list_first_entry(&inode_i->to_read_list,
-						struct vdfs4_squeeze_chunk_info, list);
-			list_del(&entry->list);
-			spin_unlock(&inode_i->to_read_lock);
-
-			next_chunk_idx = entry->order;
-		}
-
-		next_pg = next_chunk_idx <<
-			(inode_i->fbc->log_chunk_size - PAGE_SHIFT);
-
-		if (next_pg > file_size_pg)
-			goto out;
-
-		ra_pg = find_or_create_page(inode->i_mapping, next_pg, GFP_NOFS);
-		if (!ra_pg)
-			/* main read was done, so ignore read ahead error */
-			goto out;
-
-		file->f_ra.start = ra_pg->index;
-		file->f_ra.size = 1 << (inode_i->fbc->log_chunk_size - PAGE_SHIFT);
-
-		/* don't care about result */
-		vdfs4_readpage_tuned_hw_generic(file, ra_pg);
-	}
-out:
-	VT_FINISH(vt_data);
-	return ret;
-}
-#else /* not CONFIG_VDFS4_SQUEEZE */
 static int vdfs4_readpage_tuned_hw(struct file *file, struct page *page)
 {
 	int ret = 0;
@@ -1802,7 +1928,7 @@ static int vdfs4_readpage_tuned_hw(struct file *file, struct page *page)
 					PAGE_SHIFT);
 	VT_PREPARE_PARAM(vt_data);
 
-	if (page->index >= file_size_pg) {
+	if (page_folio(page)->index >= file_size_pg) {
 		clear_highpage(page);
 		SetPageUptodate(page);
 		unlock_page(page);
@@ -1829,42 +1955,63 @@ sw:
 	VT_FINISH(vt_data);
 	return ret;
 }
-#endif /* CONFIG_VDFS4_SQUEEZE */
 #endif /* CONFIG_VDFS4_HW_DECOMPRESS_SUPPORT */
+
+#define MAX_READPAGE_TUNED_RETRIES (3)
+typedef int (*readpage_tuned_fn_t)(struct file *file, struct page *page);
+
+static inline int _readpage_tuned_retry(struct file *file, struct page *page,
+					readpage_tuned_fn_t readpage_tuned_fn,
+					const char *readpage_type)
+{
+	int ret, retry_count = 0;
+
+	do {
+		if (retry_count != 0)
+			lock_page(page);
+
+		ret = readpage_tuned_fn(file, page);
+		if (!ret)
+			break;
+
+		retry_count += 1;
+		VDFS4_WARNING("read(%s) decompression retry(%d/%d)",
+			      readpage_type, retry_count,
+			      MAX_READPAGE_TUNED_RETRIES);
+	} while (retry_count < MAX_READPAGE_TUNED_RETRIES);
+
+	if (ret) {
+		VDFS4_ERR("read(%s) decompression fail", readpage_type);
+		return ret;
+	}
+
+	if (retry_count)
+		VDFS4_WARNING("decompression retry successfully done");
+
+	return ret;
+}
 
 static int vdfs4_readpage_tuned_sw_retry(struct file *file, struct page *page)
 {
-	int i = 0, ret;
+	return _readpage_tuned_retry(file, page, vdfs4_readpage_tuned_sw, "sw");
+}
 
-	do {
-		if (i)
-			lock_page(page);
-		ret = vdfs4_readpage_tuned_sw(file, page);
-		if (ret)
-			VDFS4_ERR("read(sw) decompression retry: %d", i);
-	} while (ret && (++i < 3));
-
-	if (i && !ret)
-		VDFS4_NOTICE("decompression retry successfully done");
-	return ret;
+static int vdfs4_read_folio_tuned_sw_retry(struct file *file,
+		struct folio *folio)
+{
+	return vdfs4_readpage_tuned_sw_retry(file, &folio->page);
 }
 
 #ifdef CONFIG_VDFS4_HW_DECOMPRESS_SUPPORT
 static int vdfs4_readpage_tuned_hw_retry(struct file *file, struct page *page)
 {
-	int i = 0, ret;
+	return _readpage_tuned_retry(file, page, vdfs4_readpage_tuned_hw, "hw");
+}
 
-	do {
-		if (i)
-			lock_page(page);
-		ret = vdfs4_readpage_tuned_hw(file, page);
-		if (ret)
-			VDFS4_ERR("read(hw) decompression retry: %d", i);
-	} while (ret && (++i < 3));
-
-	if (i && !ret)
-		VDFS4_NOTICE("decompression retry successfully done");
-	return ret;
+static int vdfs4_read_folio_tuned_hw_retry(struct file *file,
+		struct folio *folio)
+{
+	return vdfs4_readpage_tuned_hw_retry(file, &folio->page);
 }
 #endif
 
@@ -1946,7 +2093,7 @@ static int vdfs4_writepages(struct address_space *mapping,
 		struct writeback_control *wbc)
 {
 	struct inode *inode = mapping->host;
-	int ret;
+	int ret = 0;
 	struct blk_plug plug;
 	struct vdfs4_sb_info *sbi = inode->i_sb->s_fs_info;
 	struct vdfs4_inode_info *inode_info = VDFS4_I(inode);
@@ -1954,6 +2101,7 @@ static int vdfs4_writepages(struct address_space *mapping,
 			.bio = NULL,
 			.last_block_in_bio = 0,
 	};
+	struct folio *folio = NULL;
 
 	VT_PREPARE_PARAM(vt_data);
 	VT_AOPS_START(vt_data, vdfs_trace_aops_writepages,
@@ -1968,9 +2116,10 @@ static int vdfs4_writepages(struct address_space *mapping,
 
 	blk_start_plug(&plug);
 	/* write dirty pages */
-	ret = write_cache_pages(mapping, wbc, vdfs4_mpage_writepage, &mpd);
+	while ((folio = writeback_iter(mapping, wbc, folio, &ret)))
+		ret = vdfs4_mpage_writepage(folio, wbc, &mpd);
 	if (mpd.bio)
-		vdfs4_mpage_bio_submit(WRITE, mpd.bio);
+		vdfs4_mpage_bio_submit(REQ_OP_WRITE, mpd.bio);
 	blk_finish_plug(&plug);
 
 	vdfs4_stop_writeback(sbi);
@@ -2002,10 +2151,12 @@ static int vdfs4_writepages_special(struct address_space *mapping,
  * @param [in]	fs_data	Data array
  * @return		Returns error codes
  */
-static int vdfs4_write_begin(struct file *file, struct address_space *mapping,
-			loff_t pos, unsigned len, unsigned flags,
-			struct page **pagep, void **fsdata)
+static int vdfs4_write_begin(const struct kiocb *iocb,
+			struct address_space *mapping,
+			loff_t pos, unsigned len,
+			struct folio **foliop, void **fsdata)
 {
+	struct file *file = iocb->ki_filp;
 	int rc = 0;
 
 	VT_PREPARE_PARAM(vt_data);
@@ -2015,7 +2166,7 @@ static int vdfs4_write_begin(struct file *file, struct address_space *mapping,
 
 	vdfs4_start_transaction(VDFS4_SB(mapping->host->i_sb));
 
-	rc = block_write_begin(mapping, pos, len, flags, pagep,
+	rc = block_write_begin(mapping, pos, len, foliop,
 		vdfs4_get_block_prep_da);
 
 	if (rc)
@@ -2036,15 +2187,16 @@ static int vdfs4_write_begin(struct file *file, struct address_space *mapping,
  * @param [in]	fs_data	Data
  * @return		Returns error codes
  */
-static int vdfs4_write_end(struct file *file, struct address_space *mapping,
+static int vdfs4_write_end(const struct kiocb *iocb,
+			struct address_space *mapping,
 			loff_t pos, unsigned len, unsigned copied,
-			struct page *page, void *fsdata)
+			struct folio *folio, void *fsdata)
 {
 	struct inode *inode = mapping->host;
 	int i_size_changed = 0;
 	int ret;
 
-	ret = block_write_end(file, mapping, pos, len, copied, page, fsdata);
+	ret = block_write_end(pos, len, copied, folio);
 	/*
 	 * No need to use i_size_read() here, the i_size
 	 * cannot change under us because we hold i_mutex.
@@ -2057,8 +2209,8 @@ static int vdfs4_write_end(struct file *file, struct address_space *mapping,
 		i_size_changed = 1;
 	}
 
-	unlock_page(page);
-	put_page(page);
+	folio_unlock(folio);
+	folio_put(folio);
 
 	if (i_size_changed)
 		mark_inode_dirty(inode);
@@ -2083,10 +2235,13 @@ static int vdfs4_file_open_init_compressed(struct inode *inode)
 			int retry_count = 0;
 
 			do {
-				rc = vdfs4_init_file_decompression(inode_info, 1);
-				if (rc)
+				rc = vdfs4_init_file_decompression(inode_info);
+				if (rc == -ENOMEM)
+					VDFS4_WARNING("init decompression retry: %d",
+						      retry_count);
+				else if (rc)
 					VDFS4_ERR("init decompression retry: %d",
-						retry_count);
+						  retry_count);
 			} while (rc && (++retry_count < 3));
 		}
 		inode_unlock(inode);
@@ -2117,6 +2272,22 @@ static int vdfs4_file_open(struct inode *inode, struct file *filp)
 			rc = vdfs4_file_open_init_compressed(inode);
 		if (rc)
 			goto exit;
+		/*
+		 * vdfs4_tuned_aops{,_hw} only implement ->read_folio(), not
+		 * ->readahead(). On kernels new enough to have folios, the
+		 * generic ->read_folio()-only readahead fallback
+		 * (page_cache_ra_unbounded()/read_pages()) locks every folio
+		 * in the readahead window up front before calling
+		 * ->read_folio() on each in turn. But ->read_folio() for a
+		 * compressed/"tuned" chunk independently looks up every page
+		 * covering that whole chunk via find_or_create_page(), which
+		 * deadlocks if one of those pages is a later folio in the
+		 * same readahead window that the VFS has already locked and
+		 * is waiting on us to get back to. Disabling readahead makes
+		 * the VFS fetch exactly one folio at a time, sidestepping the
+		 * cross-page lock ordering issue entirely.
+		 */
+		filp->f_ra.ra_pages = 0;
 	}
 #ifdef CONFIG_VDFS4_SQUEEZE
 	if (is_vdfs4_inode_flag_set(inode, VDFS4_PROFILED_FILE)) {
@@ -2157,15 +2328,16 @@ static int vdfs4_file_release(struct inode *inode, struct file *file)
  * @param [in]	mode	Mode of operation
  * @return		Returns error codes
  */
-static int vdfs4_mkdir(struct inode *dir, struct dentry *dentry, umode_t mode)
+static struct dentry *vdfs4_mkdir(struct mnt_idmap *idmap, struct inode *dir,
+		struct dentry *dentry, umode_t mode)
 {
 	int rtn;
 
 	VT_PREPARE_PARAM(vt_data);
-	VT_IOPS_START(vt_data, vdfs_trace_iops_mkdir, dentry);
-	rtn = vdfs4_create(dir, dentry, S_IFDIR | mode, NULL);
+	VT_IOPS_DENTRY_START(vt_data, vdfs_trace_iops_mkdir, dentry);
+	rtn = vdfs4_create(idmap, dir, dentry, S_IFDIR | mode, false);
 	VT_FINISH(vt_data);
-	return rtn;
+	return rtn ? ERR_PTR(rtn) : NULL;
 }
 
 /**
@@ -2181,7 +2353,7 @@ static int vdfs4_rmdir(struct inode *dir, struct dentry *dentry)
 	VT_PREPARE_PARAM(vt_data);
 	if (dentry->d_inode->i_size)
 		return -ENOTEMPTY;
-	VT_IOPS_START(vt_data, vdfs_trace_iops_rmdir, dentry);
+	VT_IOPS_DENTRY_START(vt_data, vdfs_trace_iops_rmdir, dentry);
 	rtn = vdfs4_unlink(dir, dentry);
 	VT_FINISH(vt_data);
 	return rtn;
@@ -2191,13 +2363,14 @@ static int vdfs4_rmdir(struct inode *dir, struct dentry *dentry)
  * @brief		Direct IO.
  * @param [in]	iocb	Pointer to io block
  * @param [in]	iov_iter	Pointer to io iter
+ * @param [in]	offset	Offset
  * @return		Returns written size
  */
 static ssize_t vdfs4_direct_IO(struct kiocb *iocb, struct iov_iter *iter)
 {
 	ssize_t rc, inode_new_size = 0;
 	struct file *file = iocb->ki_filp;
-	struct inode *inode = file->f_path.dentry->d_inode->i_mapping->host;
+	struct inode *inode = file_inode(file)->i_mapping->host;
 	struct vdfs4_sb_info *sbi = VDFS4_SB(inode->i_sb);
 	loff_t offset = iocb->ki_pos;
 
@@ -2211,7 +2384,7 @@ static ssize_t vdfs4_direct_IO(struct kiocb *iocb, struct iov_iter *iter)
 	if (!iov_iter_rw(iter))
 		goto exit;
 
-	vdfs4_assert_i_mutex(inode);
+	vdfs4_assert_inode_lock(inode);
 
 	if (!IS_ERR_VALUE(rc)) { /* blockdev_direct_IO successfully finished */
 		if ((offset + rc) > i_size_read(inode))
@@ -2257,7 +2430,8 @@ static int vdfs4_truncate_pages(struct inode *inode, loff_t newsize)
 	}
 
 	if (is_vdfs4_inode_flag_set(inode, VDFS4_COMPRESSED_FILE)) {
-		VDFS4_ERR("Truncating compressed file is depricated");
+		VDFS4_ERR("(%s) Truncating compressed file is depricated",
+			  get_sid_from_inode(inode));
 		error = -EPERM;
 		goto exit;
 	}
@@ -2279,7 +2453,11 @@ static int vdfs4_update_inode(struct inode *inode, loff_t newsize)
 		return error;
 
 	i_size_write(inode, newsize);
-	inode->i_mtime = inode->i_ctime = current_time(inode);
+	{
+		struct timespec64 __ts = vdfs4_current_time(inode);
+		inode_set_mtime_to_ts(inode, __ts);
+		inode_set_ctime_to_ts(inode, __ts);
+	}
 
 	return error;
 }
@@ -2290,20 +2468,21 @@ static int vdfs4_update_inode(struct inode *inode, loff_t newsize)
  * @param [in]	iattr	Attributes to be set
  * @return		Returns error codes
  */
-static int vdfs4_setattr(struct dentry *dentry, struct iattr *iattr)
+static int vdfs4_setattr(struct mnt_idmap *idmap, struct dentry *dentry,
+		struct iattr *iattr)
 {
 	struct inode *inode = dentry->d_inode;
 	int error = 0;
 
 	VT_PREPARE_PARAM(vt_data);
 
-	VT_IOPS_START(vt_data, vdfs_trace_iops_setattr, dentry);
+	VT_IOPS_DENTRY_START(vt_data, vdfs_trace_iops_setattr, dentry);
 	vdfs4_start_transaction(VDFS4_SB(inode->i_sb));
-	error = setattr_prepare(dentry, iattr);
+	error = setattr_prepare(idmap, dentry, iattr);
 	if (error)
 		goto exit;
 
-	vdfs4_assert_i_mutex(inode);
+	vdfs4_assert_inode_lock(inode);
 
 	if ((iattr->ia_valid & ATTR_SIZE) &&
 			iattr->ia_size != i_size_read(inode)) {
@@ -2318,13 +2497,13 @@ static int vdfs4_setattr(struct dentry *dentry, struct iattr *iattr)
 			goto exit;
 	}
 
-	setattr_copy(inode, iattr);
+	setattr_copy(idmap, inode, iattr);
 
 	mark_inode_dirty(inode);
 
 #ifdef CONFIG_VDFS4_POSIX_ACL
 	if (iattr->ia_valid & ATTR_MODE)
-		error = posix_acl_chmod(inode, inode->i_mode);
+		error = posix_acl_chmod(idmap, dentry, inode->i_mode);
 #endif
 
 exit:
@@ -2367,6 +2546,30 @@ static int __get_record_type_on_mode(struct inode *inode, u8 *record_type)
 	return 0;
 }
 
+static int vdfs4_create_whiteout(struct dentry *parent, const char *name)
+{
+	int ret;
+	struct dentry *dentry;
+
+	dentry = d_alloc_name(parent, name);
+	if (!dentry)
+		return -ENOMEM;
+
+	ret = vdfs4_create(&nop_mnt_idmap, parent->d_inode, dentry,
+			   S_IFCHR | WHITEOUT_MODE, false);
+	if (ret) {
+		dput(dentry);
+		return ret;
+	}
+
+	init_special_inode(d_inode(dentry), d_inode(dentry)->i_mode,
+			   WHITEOUT_DEV);
+	mark_inode_dirty(d_inode(dentry));
+	dput(dentry);
+
+	return 0;
+}
+
 /**
  * @brief			Function rename.
  * @param [in]	old_dir		Pointer to old dir struct
@@ -2376,12 +2579,12 @@ static int __get_record_type_on_mode(struct inode *inode, u8 *record_type)
  * @return			Returns error codes
  */
 static int vdfs4_rename(struct inode *old_dir, struct dentry *old_dentry,
-		struct inode *new_dir, struct dentry *new_dentry)
+		struct inode *new_dir, struct dentry *new_dentry, int flags)
 {
 	struct vdfs4_sb_info *sbi = old_dir->i_sb->s_fs_info;
 	struct inode *mv_inode = old_dentry->d_inode;
 	struct vdfs4_cattree_record *record;
-	char *saved_name = NULL;
+	char *saved_name = NULL, *old_name = NULL;
 	u8 record_type;
 	int ret;
 
@@ -2390,7 +2593,7 @@ static int vdfs4_rename(struct inode *old_dir, struct dentry *old_dentry,
 	if (new_dentry->d_name.len > VDFS4_FILE_NAME_LEN)
 		return -ENAMETOOLONG;
 
-	VT_IOPS_START(vt_data, vdfs_trace_iops_rename, old_dentry);
+	VT_IOPS_DENTRY_START(vt_data, vdfs_trace_iops_rename, old_dentry);
 	vdfs4_start_transaction(sbi);
 
 	if (new_dentry->d_inode) {
@@ -2403,8 +2606,8 @@ static int vdfs4_rename(struct inode *old_dir, struct dentry *old_dentry,
 	}
 
 	/*
-	 * mv_inode->i_mutex is not always locked here, but this seems ok.
-	 * We have source/destination dir i_mutex and catalog_tree which
+	 * mv_inode->i_rwsem is not always locked here, but this seems ok.
+	 * We have source/destination dir i_rwsem and catalog_tree which
 	 * protects everything.
 	 */
 
@@ -2453,27 +2656,35 @@ static int vdfs4_rename(struct inode *old_dir, struct dentry *old_dentry,
 
 	if (!(is_vdfs4_inode_flag_set(mv_inode, HARD_LINK))) {
 		VDFS4_I(mv_inode)->parent_id = new_dir->i_ino;
-		kfree(VDFS4_I(mv_inode)->name);
+		old_name = VDFS4_I(mv_inode)->name;
 		VDFS4_I(mv_inode)->name = saved_name;
 	}
 
 	vdfs4_cattree_w_unlock(sbi);
 
-	mv_inode->i_ctime = current_time(mv_inode);
+	if (flags & RENAME_WHITEOUT) {
+		ret = vdfs4_create_whiteout(old_dentry->d_parent,
+					 old_dentry->d_name.name);
+		if (ret)
+			goto error_whiteout;
+	}
+
+	inode_set_ctime_to_ts(mv_inode, vdfs4_current_time(mv_inode));
 	mark_inode_dirty(mv_inode);
 
-	vdfs4_assert_i_mutex(old_dir);
+	vdfs4_assert_inode_lock(old_dir);
 	if (old_dir->i_size != 0)
 		old_dir->i_size--;
 	else
 		VDFS4_DEBUG_INO("Files count mismatch");
-	old_dir->i_ctime = old_dir->i_mtime = current_time(old_dir);
+	vdfs4_update_ctime_mtime(old_dir, vdfs4_current_time(old_dir));
 	mark_inode_dirty(old_dir);
 
-	vdfs4_assert_i_mutex(new_dir);
+	vdfs4_assert_inode_lock(new_dir);
 	new_dir->i_size++;
-	new_dir->i_ctime = new_dir->i_mtime = current_time(new_dir);
+	vdfs4_update_ctime_mtime(new_dir, vdfs4_current_time(new_dir));
 	mark_inode_dirty(new_dir);
+	kfree(old_name);
 exit:
 	vdfs4_stop_transaction(sbi);
 	VT_FINISH(vt_data);
@@ -2484,6 +2695,43 @@ remove_record:
 			new_dentry->d_name.name, new_dentry->d_name.len,
 			VDFS4_I(mv_inode)->record_type);
 error:
+	vdfs4_cattree_w_unlock(sbi);
+	vdfs4_stop_transaction(sbi);
+	kfree(saved_name);
+	VT_FINISH(vt_data);
+	return ret;
+
+error_whiteout:
+	vdfs4_cattree_w_lock(sbi);
+	/*
+	 * Insert old record again
+	 */
+	record = vdfs4_cattree_place_record(sbi->catalog_tree, mv_inode->i_ino,
+				    old_dir->i_ino, old_dentry->d_name.name,
+				    old_dentry->d_name.len,
+				    VDFS4_I(mv_inode)->record_type);
+	if (IS_ERR(record)) {
+		vdfs4_cattree_w_unlock(sbi);
+		vdfs4_stop_transaction(sbi);
+		kfree(old_name);
+		VT_FINISH(vt_data);
+		return ret;
+	}
+
+	vdfs4_fill_cattree_record(mv_inode, record);
+	vdfs4_release_dirty_record((struct vdfs4_btree_gen_record *) record);
+	/*
+	 * remove new record
+	 */
+	vdfs4_cattree_remove(sbi->catalog_tree, mv_inode->i_ino, new_dir->i_ino,
+			new_dentry->d_name.name, new_dentry->d_name.len,
+			VDFS4_I(mv_inode)->record_type);
+
+	if (!(is_vdfs4_inode_flag_set(mv_inode, HARD_LINK))) {
+		VDFS4_I(mv_inode)->parent_id = old_dir->i_ino;
+		VDFS4_I(mv_inode)->name = old_name;
+	}
+
 	vdfs4_cattree_w_unlock(sbi);
 	vdfs4_stop_transaction(sbi);
 	kfree(saved_name);
@@ -2514,13 +2762,13 @@ static int vdfs4_cross_rename(struct inode *old_dir, struct dentry *old_dentry,
 
 	VT_PREPARE_PARAM(vt_data);
 
-	VT_IOPS_START(vt_data, vdfs_trace_iops_rename2, old_dentry);
+	VT_IOPS_DENTRY_START(vt_data, vdfs_trace_iops_rename2, old_dentry);
 
 	vdfs4_start_transaction(sbi);
 
 	/*
-	 * old/new_inode->i_mutex is not always locked here, but this seems ok.
-	 * We have source/destination dir i_mutex and catalog_tree which
+	 * old/new_inode->i_rwsem is not always locked here, but this seems ok.
+	 * We have source/destination dir i_rwsem and catalog_tree which
 	 * protects everything.
 	 */
 	VDFS4_DEBUG_MUTEX("cattree mutex w lock");
@@ -2602,17 +2850,17 @@ static int vdfs4_cross_rename(struct inode *old_dir, struct dentry *old_dentry,
 
 	vdfs4_cattree_w_unlock(sbi);
 
-	old_inode->i_ctime = current_time(old_inode);
+	inode_set_ctime_to_ts(old_inode, vdfs4_current_time(old_inode));
 	mark_inode_dirty(old_inode);
-	new_inode->i_ctime = current_time(new_inode);
+	inode_set_ctime_to_ts(new_inode, vdfs4_current_time(new_inode));
 	mark_inode_dirty(new_inode);
 
-	vdfs4_assert_i_mutex(old_dir);
-	old_dir->i_ctime = old_dir->i_mtime = current_time(old_dir);
+	vdfs4_assert_inode_lock(old_dir);
+	vdfs4_update_ctime_mtime(old_dir, vdfs4_current_time(old_dir));
 	mark_inode_dirty(old_dir);
 
-	vdfs4_assert_i_mutex(new_dir);
-	new_dir->i_ctime = new_dir->i_mtime = current_time(new_dir);
+	vdfs4_assert_inode_lock(new_dir);
+	vdfs4_update_ctime_mtime(new_dir, vdfs4_current_time(new_dir));
 	mark_inode_dirty(new_dir);
 
 	vdfs4_stop_transaction(sbi);
@@ -2645,18 +2893,19 @@ error:
 	return ret;
 }
 
-static int vdfs4_rename2(struct inode *old_dir, struct dentry *old_dentry,
+static int vdfs4_rename2(struct mnt_idmap *idmap, struct inode *old_dir,
+			 struct dentry *old_dentry,
 			 struct inode *new_dir, struct dentry *new_dentry,
 			 unsigned int flags)
 {
-	if (flags & ~(RENAME_NOREPLACE | RENAME_EXCHANGE))
+	if (flags & ~(RENAME_NOREPLACE | RENAME_EXCHANGE | RENAME_WHITEOUT))
 		return -EINVAL;
 
 	if (flags & RENAME_EXCHANGE)
 		return vdfs4_cross_rename(old_dir, old_dentry,
 					  new_dir, new_dentry);
 
-	return vdfs4_rename(old_dir, old_dentry, new_dir, new_dentry);
+	return vdfs4_rename(old_dir, old_dentry, new_dir, new_dentry, flags);
 }
 
 /**
@@ -2669,7 +2918,7 @@ static int vdfs4_rename2(struct inode *old_dir, struct dentry *old_dentry,
  * @return			Returns error codes
  */
 static int add_hlink_record(struct vdfs4_btree *cat_tree, ino_t ino_n,
-		ino_t par_ino_n, umode_t file_mode, struct qstr *name)
+		ino_t par_ino_n, umode_t file_mode, const struct qstr *name)
 {
 	struct vdfs4_catalog_hlink_record *hlink_value;
 	struct vdfs4_cattree_record *record;
@@ -2779,7 +3028,7 @@ static int vdfs4_link(struct dentry *old_dentry, struct inode *dir,
 
 	VT_PREPARE_PARAM(vt_data);
 
-	vdfs4_assert_i_mutex(inode);
+	vdfs4_assert_inode_lock(inode);
 
 	if (dentry->d_name.len > VDFS4_FILE_NAME_LEN)
 		return -ENAMETOOLONG;
@@ -2787,7 +3036,7 @@ static int vdfs4_link(struct dentry *old_dentry, struct inode *dir,
 	if (inode->i_nlink >= VDFS4_LINK_MAX)
 		return -EMLINK;
 
-	VT_IOPS_START(vt_data, vdfs_trace_iops_link, dentry);
+	VT_IOPS_DENTRY_START(vt_data, vdfs_trace_iops_link, dentry);
 	vdfs4_start_transaction(sbi);
 	vdfs4_cattree_w_lock(sbi);
 
@@ -2805,7 +3054,7 @@ static int vdfs4_link(struct dentry *old_dentry, struct inode *dir,
 	VDFS4_DEBUG_MUTEX("cattree mutex w lock un");
 	vdfs4_cattree_w_unlock(sbi);
 
-	inode->i_ctime = current_time(inode);
+	inode_set_ctime_to_ts(inode, vdfs4_current_time(inode));
 
 	ihold(inode);
 	d_instantiate(dentry, inode);
@@ -2813,9 +3062,8 @@ static int vdfs4_link(struct dentry *old_dentry, struct inode *dir,
 
 	mark_inode_dirty(inode);
 
-	vdfs4_assert_i_mutex(dir);
-	dir->i_ctime = current_time(dir);
-	dir->i_mtime = current_time(dir);
+	vdfs4_assert_inode_lock(dir);
+	vdfs4_update_ctime_mtime(dir, vdfs4_current_time(dir));
 	dir->i_size++;
 	mark_inode_dirty(dir);
 
@@ -2837,18 +3085,18 @@ err_exit:
  * @param [in]		rdev	Device
  * @return			Returns 0 on success, errno on failure
  */
-static int vdfs4_mknod(struct inode *dir, struct dentry *dentry,
-			umode_t mode, dev_t rdev)
+static int vdfs4_mknod(struct mnt_idmap *idmap, struct inode *dir,
+			struct dentry *dentry, umode_t mode, dev_t rdev)
 {
 	struct inode *created_ino;
 	int ret;
 
 	VT_PREPARE_PARAM(vt_data);
 
-	VT_IOPS_START(vt_data, vdfs_trace_iops_mknod, dentry);
+	VT_IOPS_DENTRY_START(vt_data, vdfs_trace_iops_mknod, dentry);
 	vdfs4_start_transaction(VDFS4_SB(dir->i_sb));
 
-	ret = vdfs4_create(dir, dentry, mode, NULL);
+	ret = vdfs4_create(idmap, dir, dentry, mode, false);
 	if (ret)
 		goto exit;
 
@@ -2868,8 +3116,8 @@ exit:
  * @param [in]		symname Symbolic link name
  * @return			Returns 0 on success, errno on failure
  */
-static int vdfs4_symlink(struct inode *dir, struct dentry *dentry,
-	const char *symname)
+static int vdfs4_symlink(struct mnt_idmap *idmap, struct inode *dir,
+	struct dentry *dentry, const char *symname)
 {
 	int ret;
 	struct inode *created_ino;
@@ -2882,14 +3130,14 @@ static int vdfs4_symlink(struct inode *dir, struct dentry *dentry,
 			(dentry->d_name.len > VDFS4_FILE_NAME_LEN))
 		return -ENAMETOOLONG;
 
-	VT_IOPS_START(vt_data, vdfs_trace_iops_symlink, dentry);
+	VT_IOPS_DENTRY_START(vt_data, vdfs_trace_iops_symlink, dentry);
 	vdfs4_start_transaction(VDFS4_SB(dir->i_sb));
 
 	ret = vdfs4_reserve_space(dir, blocks_allocated);
 	if (ret)
 		goto err_reserve;
 
-	ret = vdfs4_create(dir, dentry, S_IFLNK | S_IRWXUGO, NULL);
+	ret = vdfs4_create(idmap, dir, dentry, S_IFLNK | S_IRWXUGO, false);
 	if (ret)
 		goto err_create;
 	created_ino = dentry->d_inode;
@@ -2933,37 +3181,40 @@ err_reserve:
  * The eMMCFS address space operations.
  */
 const struct address_space_operations vdfs4_aops = {
-	.readpage	= vdfs4_readpage,
-#if (LINUX_VERSION_CODE < KERNEL_VERSION(5,8,0))
-	.readpages	= vdfs4_readpages,
-#else
+	.read_folio	= vdfs4_read_folio,
 	.readahead	= vdfs4_readahead,
-#endif
-	.writepage	= vdfs4_writepage,
 	.writepages	= vdfs4_writepages,
 	.write_begin	= vdfs4_write_begin,
 	.write_end	= vdfs4_write_end,
 	.bmap		= vdfs4_bmap,
 	.direct_IO	= vdfs4_direct_IO,
-	.migratepage	= buffer_migrate_page,
-	.releasepage = vdfs4_releasepage,
-/*	.set_page_dirty = __set_page_dirty_buffers,*/
+	.migrate_folio	= buffer_migrate_folio,
+	.release_folio = vdfs4_release_folio,
+	.dirty_folio	= block_dirty_folio,
 
 };
 
+const struct address_space_operations vdfs4_inline_data_aops = {
+	.read_folio	= vdfs4_read_folio_inline_data,
+};
+
+const struct address_space_operations vdfs4_comp_inline_data_aops = {
+	.read_folio	= vdfs4_read_folio_comp_inline_data,
+};
+
 const struct address_space_operations vdfs4_tuned_aops = {
-	.readpage	= vdfs4_readpage_tuned_sw_retry,
+	.read_folio	= vdfs4_read_folio_tuned_sw_retry,
 };
 
 
 #ifdef CONFIG_VDFS4_HW_DECOMPRESS_SUPPORT
 const struct address_space_operations vdfs4_tuned_aops_hw = {
-	.readpage	= vdfs4_readpage_tuned_hw_retry,
+	.read_folio	= vdfs4_read_folio_tuned_hw_retry,
 };
 #endif /* VDFS4_HW_DECOMPRESS_SUPPORT */
 
-static int vdfs4_fail_migrate_page(struct address_space *mapping,
-			struct page *newpage, struct page *page,
+static int vdfs4_fail_migrate_folio(struct address_space *mapping,
+			struct folio *dst, struct folio *src,
 				enum migrate_mode mode)
 {
 	return -EIO;
@@ -2973,15 +3224,15 @@ static int vdfs4_fail_migrate_page(struct address_space *mapping,
  * Special aops for meta inode.
  */
 static const struct address_space_operations vdfs4_aops_special = {
-	.readpage	= vdfs4_readpage_special,
-	.readpages	= vdfs4_readpages_special,
+	.read_folio	= vdfs4_read_folio_special,
+	.readahead	= vdfs4_readahead_special,
 	.writepages	= vdfs4_writepages_special,
 	.write_begin	= vdfs4_write_begin,
 	.write_end	= vdfs4_write_end,
 	.bmap		= vdfs4_bmap,
 	.direct_IO	= vdfs4_direct_IO,
-	.migratepage	= vdfs4_fail_migrate_page,
-/*	.set_page_dirty = __set_page_dirty_buffers,*/
+	.migrate_folio	= vdfs4_fail_migrate_folio,
+	.dirty_folio	= block_dirty_folio,
 };
 
 /**
@@ -3004,8 +3255,9 @@ static const struct inode_operations vdfs4_dir_inode_operations = {
 
 	.listxattr	= vdfs4_listxattr,
 #ifdef CONFIG_VDFS4_POSIX_ACL
-	.get_acl	= vdfs4_get_acl,
-	.set_acl	= vdfs4_set_acl,
+	.get_inode_acl	= vdfs4_get_inode_acl,
+	.get_acl	= vdfs4_i_op_get_acl,
+	.set_acl	= vdfs4_i_op_set_acl,
 #endif
 };
 
@@ -3019,6 +3271,14 @@ static const struct inode_operations vdfs4_symlink_inode_operations = {
 	.listxattr	= vdfs4_listxattr,
 };
 
+/**
+ * The fast symlink inode operations.
+ */
+static const struct inode_operations vdfs4_fast_symlink_inode_operations = {
+	.get_link	= simple_get_link,
+	.setattr	= vdfs4_setattr,
+	.listxattr	= vdfs4_listxattr,
+};
 
 /**
  * The eMMCFS directory operations.
@@ -3028,7 +3288,7 @@ const struct file_operations vdfs4_dir_operations = {
 	 * [vdfs4_dir_ops] add to vdfs4_dir_operations necessary methods */
 	.llseek		= vdfs4_llseek_dir,
 	.read		= generic_read_dir,
-	.iterate	= vdfs4_iterate,
+	.iterate_shared	= vdfs4_iterate,
 	.release	= vdfs4_release_dir,
 	.unlocked_ioctl = vdfs4_dir_ioctl,
 	.fsync		= vdfs4_dir_fsync,
@@ -3045,19 +3305,20 @@ static int vdfs4_file_fsync(struct file *file, loff_t start, loff_t end,
 	struct inode *inode = file->f_mapping->host;
 	struct super_block *sb = inode->i_sb;
 	int ret;
-
+	struct iowait_dbg_info iow_info;
 	VT_PREPARE_PARAM(vt_data);
 
+	vdfs4_iowait_debugger_start(&iow_info);
 	trace_vdfs4_file_fsync_enter(file, start, end, datasync);
 	VT_FOPS_START(vt_data, vdfs_trace_fops_fsync,
 		      inode->i_sb->s_bdev->bd_part,
-		      file->f_path.dentry->d_inode, file);
+		      file_inode(file), file);
 
 	ret = filemap_write_and_wait_range(inode->i_mapping, start, end);
 	if (ret)
 		goto exit;
 
-	if (!datasync || (inode->i_state & I_DIRTY_DATASYNC)) {
+	if (!datasync || (inode_state_read_once(inode) & I_DIRTY_DATASYNC)) {
 		down_read(&sb->s_umount);
 		ret = sync_filesystem(sb);
 		up_read(&sb->s_umount);
@@ -3066,9 +3327,13 @@ static int vdfs4_file_fsync(struct file *file, loff_t start, loff_t end,
 	trace_vdfs4_file_fsync_exit(file, ret);
 exit:
 	VT_FINISH(vt_data);
+	vdfs4_iowait_debugger_finish(&iow_info,
+		     datasync ? IOWAIT_OPS_FDSYNC:IOWAIT_OPS_FSYNC, inode);
+
 	return ret;
 }
 
+#ifdef CONFIG_VDFS4_FALLOCATE
 static long vdfs4_fallocate(struct file *file, int mode,
 			    loff_t offset, loff_t len)
 {
@@ -3080,9 +3345,20 @@ static long vdfs4_fallocate(struct file *file, int mode,
 	sector_t offset_alloc_hint = 0;
 	unsigned int i=0, lblk, max_blocks;
 	struct vdfs4_extent_info extent;
+	struct iowait_dbg_info iow_info;
 
-	VDFS4_INFO("fallocate - filename:%s,mode:0x%08X,offset:%llu,len:%llu\n",
-		   file->f_path.dentry->d_iname, mode, offset, len);
+	VT_PREPARE_PARAM(vt_data);
+
+	vdfs4_iowait_debugger_start(&iow_info);
+
+	pr_warn("fallocate - comm:%s,filename:%s,mode:0x%08X,offset:%llu,len:%llu\n",
+		current->comm, file->f_path.dentry->d_iname, mode, offset, len);
+#ifdef CONFIG_TIZEN_VLOGGER
+	vlog_info("VTRACE", "fallocate - comm:%s,filename:%s,mode:0x%08X,offset:%llu,len:%llu",
+		  current->comm, file->f_path.dentry->d_iname,
+		  mode, offset, len);
+#endif
+
 	if (!S_ISREG(inode->i_mode))
 		return -EINVAL;
 
@@ -3098,6 +3374,9 @@ static long vdfs4_fallocate(struct file *file, int mode,
 		if (ret)
 			return ret;
 	}
+
+	VT_FOPS_RW_START(vt_data, vdfs_trace_fops_fallocate,
+		 inode->i_sb->s_bdev->bd_part, inode, file, offset, len);
 
 	lblk = offset >> sbi->block_size_shift;
 	max_blocks = (ALIGN(new_size, sbi->block_size)
@@ -3138,15 +3417,19 @@ static long vdfs4_fallocate(struct file *file, int mode,
 		goto err_allocate;
 
 out:
-	inode->i_ctime = current_time(inode);
+	inode_set_ctime_to_ts(inode, vdfs4_current_time(inode));
 	if (!(mode & FALLOC_FL_KEEP_SIZE)) {
 		i_size_write(inode, new_size);
-		inode->i_mtime = current_time(inode);
+		inode_set_mtime_to_ts(inode, vdfs4_current_time(inode));
 	}
 	mark_inode_dirty(inode);
 
 	vdfs4_stop_transaction(sbi);
 	inode_unlock(inode);
+
+	VT_FINISH(vt_data);
+	vdfs4_iowait_debugger_finish(&iow_info, IOWAIT_OPS_FALLOCATE, inode);
+
 	return ret;
 
 err_allocate:
@@ -3160,8 +3443,8 @@ err_reserve:
 			continue;
 		if (vdfs4_runtime_extent_del(lblk + i,
 					     &i_info->runtime_extents)) {
-			VDFS4_ERR("Failed to delete runtime extent"
-				  "(rtn:%ld,iblk:%u)", ret, lblk+i);
+			VDFS4_ERR("(%s) Failed to delete runtime extent(rtn:%ld,iblk:%u)",
+				  get_sid_from_sbi(sbi), ret, lblk+i);
 			continue;
 		}
 		vdfs4_free_reserved_space(inode, 1);
@@ -3174,10 +3457,15 @@ err_reserve:
 		      i_info->name, len,
 		      (sbi->free_blocks_count << sbi->block_size_shift));
 	else
-		VDFS4_ERR("fallocate: failed(%ld)(%s,%llu,%llu)",
-			  ret, i_info->name, offset, len);
+		VDFS4_ERR("(%s) fallocate: failed(%ld)(%s,%llu,%llu)",
+			  get_sid_from_sbi(sbi), ret, i_info->name, offset, len);
+
+	VT_FINISH(vt_data);
+	vdfs4_iowait_debugger_finish(&iow_info, IOWAIT_OPS_FALLOCATE, inode);
+
 	return ret;
 }
+#endif
 
 #define MAX(a, b) ((a) > (b) ? (a) : (b))
 
@@ -3211,18 +3499,21 @@ static ssize_t vdfs4_file_write_iter(struct kiocb *iocb,
 				     struct iov_iter *iov_iter)
 {
 	ssize_t ret = 0;
-#ifdef CONFIG_VDFS4_TRACE
-	struct inode *inode = INODE(iocb);
-#endif
-
+	struct iowait_dbg_info iow_info;
 	VT_PREPARE_PARAM(vt_data);
+
+	vdfs4_iowait_debugger_start(&iow_info);
 	trace_vdfs4_file_write_iter(iocb, iov_iter);
 	VT_FOPS_RW_START(vt_data, vdfs_trace_fops_write_iter,
-			 iocb->ki_filp->f_inode->i_sb->s_bdev->bd_part,
-			 inode, iocb->ki_filp,
+			 INODE(iocb)->i_sb->s_bdev->bd_part,
+			 INODE(iocb), iocb->ki_filp,
 			 iocb->ki_pos, iov_iter->count);
 	ret = generic_file_write_iter(iocb, iov_iter);
+
 	VT_FINISH(vt_data);
+	vdfs4_iowait_debugger_rw_finish(&iow_info, IOWAIT_OPS_WRITE,
+					INODE(iocb), ret);
+
 	return ret;
 }
 
@@ -3235,21 +3526,23 @@ static ssize_t vdfs4_file_write_iter(struct kiocb *iocb,
 static ssize_t vdfs4_file_read_iter(struct kiocb *iocb,
 				    struct iov_iter *iov_iter)
 {
-#if defined(CONFIG_VDFS4_AUTHENTICATION) || defined(CONFIG_VDFS4_DEBUG) || defined(CONFIG_VDFS4_TRACE)
 	struct inode *inode = INODE(iocb);
-#endif
 	ssize_t ret;
+	struct iowait_dbg_info iow_info;
 
 	VT_PREPARE_PARAM(vt_data);
 
+	vdfs4_iowait_debugger_start(&iow_info);
+
 #ifdef CONFIG_VDFS4_AUTHENTICATION
 	if (current_reads_only_authenticated(inode, false)) {
-#ifdef CONFIG_VDFS4_DEBUG_AUTHENTICATION
+#ifdef CONFIG_VDFS4_DEBUG_AUTHENTICAION
 		if (!VDFS4_I(inode)->informed_about_fail_read)
 #endif
-			VDFS4_ERR("read is not permited: %lu:%s",
-				inode->i_ino, VDFS4_I(inode)->name);
-#ifdef CONFIG_VDFS4_DEBUG_AUTHENTICATION
+			VDFS4_ERR("(%s) read is not permited: %lu:%s",
+				  get_sid_from_inode(inode), inode->i_ino,
+				  VDFS4_I(inode)->name);
+#ifdef CONFIG_VDFS4_DEBUG_AUTHENTICAION
 		VDFS4_I(inode)->informed_about_fail_read = 1;
 #else
 		return -EPERM;
@@ -3268,10 +3561,13 @@ static ssize_t vdfs4_file_read_iter(struct kiocb *iocb,
 			(int)ret, inode->i_ino, VDFS4_I(inode)->name);
 #endif
 	VT_FOPS_RW_FINISH(vt_data, vdfs_trace_fops_read_iter,
-			 iocb->ki_filp->f_inode->i_sb->s_bdev->bd_part,
+			 inode->i_sb->s_bdev->bd_part,
 			 inode, iocb->ki_filp,
 			 iocb->ki_pos - ((ret >= 0) ? ret : 0),
 			 (ret >= 0) ? ret : 0);
+
+	vdfs4_iowait_debugger_rw_finish(&iow_info, IOWAIT_OPS_READ, inode, ret);
+
 	return ret;
 }
 
@@ -3288,16 +3584,16 @@ static ssize_t vdfs4_file_splice_read(struct file *in, loff_t *ppos,
 		VDFS4_ERR("read is not permited:  %lu:%s",
 			  in->f_mapping->host->i_ino,
 			  VDFS4_I(in->f_mapping->host)->name);
-#ifndef CONFIG_VDFS4_DEBUG_AUTHENTICATION
+#ifndef CONFIG_VDFS4_DEBUG_AUTHENTICAION
 		return -EPERM;
 #endif
 	}
 #endif
 	VT_START(vt_data);
-	ret = generic_file_splice_read(in, ppos, pipe, len, flags);
+	ret = filemap_splice_read(in, ppos, pipe, len, flags);
 	VT_FOPS_RW_FINISH(vt_data, vdfs_trace_fops_splice_read,
-			 in->f_inode->i_sb->s_bdev->bd_part,
-			 in->f_path.dentry->d_inode, in,
+			 file_inode(in)->i_sb->s_bdev->bd_part,
+			 file_inode(in), in,
 			 *ppos - ((ret >= 0) ? ret : 0),
 			 (ret >= 0) ? ret : 0);
 	return ret;
@@ -3305,55 +3601,113 @@ static ssize_t vdfs4_file_splice_read(struct file *in, loff_t *ppos,
 
 
 #ifdef CONFIG_VDFS4_AUTHENTICATION
+#ifdef CONFIG_MINIMAL_CORE
+static void kpi_fault_for_security_error(struct inode *inode)
+{
+	char comm[128] = {0,};
+	char filename[128] = {0,};
+
+	strncpy(comm, current->comm, sizeof(comm) - 1);
+	strncpy(filename, VDFS4_I(inode)->name, sizeof(filename) - 1);
+	set_kpi_fault(0, 0, comm, filename, "Security-ERROR", -1);
+}
+#else
+static void kpi_fault_for_security_error(struct inode *inode)
+{
+}
+#endif
+
+#ifdef CONFIG_VDFS4_DEBUG_AUTHENTICAION
 static int check_execution_available(struct inode *inode,
 		struct vm_area_struct *vma)
 {
 	if (!is_sbi_flag_set(VDFS4_SB(inode->i_sb), VOLUME_AUTH))
 		return 0;
 
-	if (!is_vdfs4_inode_flag_set(inode, VDFS4_AUTH_FILE)) {
-		if (vma->vm_flags & VM_EXEC) {
-#ifdef CONFIG_VDFS4_DEBUG_AUTHENTICATION
-			if (!VDFS4_I(inode)->informed_about_fail_read) {
-				VDFS4_I(inode)->informed_about_fail_read = 1;
-				VDFS4_SECURITY_ERR("Security violation detected [task:%s(%d)]."
-						" Try to execute non-auth file %s(%lu).\n"
-						" As debug/perf image is used, the execution will be PERMITTED.\n",
-						current->comm,
-						current->pid,
-						VDFS4_I(inode)->name,
-						inode->i_ino);
-			}
-		}
-#else
-			VDFS4_SECURITY_ERR("Security violation detected [task:%s(%d)]."
-					" Try to execute non-auth file %s(%lu).\n",
-					current->comm,
-					current->pid,
-					VDFS4_I(inode)->name,
-					inode->i_ino);
-			return -EPERM;
-		}
-		/* Forbid remmaping to executable */
-		vma->vm_flags &= (unsigned long)~VM_MAYEXEC;
-#endif
+	if (is_vdfs4_inode_flag_set(inode, VDFS4_AUTH_FILE))
+		goto read_check;
+
+	if (VDFS4_I(inode)->informed_about_fail_read)
+		goto read_check;
+
+	if (vma->vm_flags & VM_EXEC) {
+		struct task_struct *p;
+		struct file *exe_file;
+
+		rcu_read_lock();
+		p = rcu_dereference(current->real_parent);
+		exe_file = rcu_dereference(current->mm->exe_file);
+		VDFS4_SECURITY_ERR("Security violation detected."
+			"[task:%s(pid:%d, mnt:%s)][parent:%s(pid:%d)]"
+			"[file:%s(ino:%lu, mnt:%s)]"
+			" but execution is ALLOWED - development image.",
+			/* task */
+			current->comm, task_pid_nr(current),
+			exe_file ? exe_file->f_path.mnt->mnt_sb->s_id: "",
+			/* parent */
+			p->comm, task_pid_nr(p),
+			/* file */
+			VDFS4_I(inode)->name, inode->i_ino, inode->i_sb->s_id
+			);
+		rcu_read_unlock();
+		kpi_fault_for_security_error(inode);
+		VDFS4_I(inode)->informed_about_fail_read = 1;
 	}
 
-	if (current_reads_only_authenticated(inode, true))
-#ifndef CONFIG_VDFS4_DEBUG_AUTHENTICATION
-		return -EPERM;
-#else
-		return 0;
-#endif
+read_check:
+	current_reads_only_authenticated(inode, true);
 
 	return 0;
 }
+#else
+static int check_execution_available(struct inode *inode,
+		struct vm_area_struct *vma)
+{
+	if (!is_sbi_flag_set(VDFS4_SB(inode->i_sb), VOLUME_AUTH))
+		return 0;
+
+	if (is_vdfs4_inode_flag_set(inode, VDFS4_AUTH_FILE))
+		goto read_check;
+
+	if (vma->vm_flags & VM_EXEC) {
+		struct task_struct *p;
+		struct file *exe_file;
+
+		rcu_read_lock();
+		p = rcu_dereference(current->real_parent);
+		exe_file = rcu_dereference(current->mm->exe_file);
+		VDFS4_SECURITY_ERR("Security violation detected."
+			"[task:%s(pid:%d, mnt:%s)][parent:%s(pid:%d)]"
+			"[file:%s(ino:%lu, mnt:%s)]",
+			/* task */
+			current->comm, task_pid_nr(current),
+			exe_file ? exe_file->f_path.mnt->mnt_sb->s_id: "",
+			/* parent */
+			p->comm, task_pid_nr(p),
+			/* file */
+			VDFS4_I(inode)->name, inode->i_ino, inode->i_sb->s_id
+			);
+		rcu_read_unlock();
+		kpi_fault_for_security_error(inode);
+		return -EPERM;
+	}
+
+	/* Forbid remmaping to executable */
+	vm_flags_clear(vma, VM_MAYEXEC);
+
+read_check:
+	if (current_reads_only_authenticated(inode, true))
+		return -EPERM;
+
+	return 0;
+}
+#endif
 #endif
 
 static int vdfs4_file_mmap(struct file *file, struct vm_area_struct *vma)
 {
 #ifdef CONFIG_VDFS4_AUTHENTICATION
-	struct inode *inode = file->f_path.dentry->d_inode;
+	struct inode *inode = file_inode(file);
 	int ret;
 #endif
 
@@ -3370,7 +3724,7 @@ static int vdfs4_file_readonly_mmap(struct file *file,
 		struct vm_area_struct *vma)
 {
 #ifdef CONFIG_VDFS4_AUTHENTICATION
-	struct inode *inode = file->f_path.dentry->d_inode;
+	struct inode *inode = file_inode(file);
 	int ret = check_execution_available(inode, vma);
 
 	if (ret)
@@ -3396,7 +3750,9 @@ static const struct file_operations vdfs4_file_operations = {
 #ifdef CONFIG_COMPAT
 	.compat_ioctl	= vdfs4_compat_ioctl,
 #endif
+#ifdef CONFIG_VDFS4_FALLOCATE
 	.fallocate	= vdfs4_fallocate,
+#endif
 };
 
 static const struct file_operations vdfs4_tuned_file_operations = {
@@ -3416,8 +3772,9 @@ const struct inode_operations vdfs4_special_inode_operations = {
 	.setattr	= vdfs4_setattr,
 	.listxattr	= vdfs4_listxattr,
 #ifdef CONFIG_VDFS4_POSIX_ACL
-	.get_acl	= vdfs4_get_acl,
-	.set_acl	= vdfs4_set_acl,
+	.get_inode_acl	= vdfs4_get_inode_acl,
+	.get_acl	= vdfs4_i_op_get_acl,
+	.set_acl	= vdfs4_i_op_set_acl,
 #endif
 };
 /**
@@ -3427,8 +3784,9 @@ static const struct inode_operations vdfs4_file_inode_operations = {
 	.setattr	= vdfs4_setattr,
 	.listxattr	= vdfs4_listxattr,
 #ifdef CONFIG_VDFS4_POSIX_ACL
-	.get_acl	= vdfs4_get_acl,
-	.set_acl	= vdfs4_set_acl,
+	.get_inode_acl	= vdfs4_get_inode_acl,
+	.get_acl	= vdfs4_i_op_get_acl,
+	.set_acl	= vdfs4_i_op_set_acl,
 #endif
 };
 
@@ -3456,20 +3814,32 @@ static int vdfs4_fill_inode(struct inode *inode,
 	VDFS4_I(inode)->next_orphan_id =
 		le64_to_cpu(folder_val->next_orphan_id);
 
-	inode->i_mtime = vdfs4_decode_time(folder_val->modification_time);
-	inode->i_atime = vdfs4_decode_time(folder_val->access_time);
-	inode->i_ctime = vdfs4_decode_time(folder_val->creation_time);
+	inode_set_mtime_to_ts(inode,
+			vdfs4_decode_time(folder_val->modification_time));
+	inode_set_atime_to_ts(inode,
+			vdfs4_decode_time(folder_val->access_time));
+	inode_set_ctime_to_ts(inode,
+			vdfs4_decode_time(folder_val->creation_time));
 
 	if (S_ISLNK(inode->i_mode)) {
 		inode->i_op = &vdfs4_symlink_inode_operations;
-		inode->i_mapping->a_ops = &vdfs4_aops;
+		if (vdfs4_is_inline_data_inode(inode))
+			inode->i_mapping->a_ops = &vdfs4_inline_data_aops;
+		else if (vdfs4_is_comp_inline_data_inode(inode))
+			inode->i_mapping->a_ops = &vdfs4_comp_inline_data_aops;
+		else
+			inode->i_mapping->a_ops = &vdfs4_aops;
 		inode->i_fop = &vdfs4_file_operations;
-
+		inode_nohighmem(inode);
 	} else if (S_ISREG(inode->i_mode)) {
 		inode->i_op = &vdfs4_file_inode_operations;
-		inode->i_mapping->a_ops = &vdfs4_aops;
+		if (vdfs4_is_inline_data_inode(inode))
+			inode->i_mapping->a_ops = &vdfs4_inline_data_aops;
+		else if (vdfs4_is_comp_inline_data_inode(inode))
+			inode->i_mapping->a_ops = &vdfs4_comp_inline_data_aops;
+		else
+			inode->i_mapping->a_ops = &vdfs4_aops;
 		inode->i_fop = &vdfs4_file_operations;
-
 	} else if (S_ISDIR(inode->i_mode)) {
 		inode->i_size = (loff_t)le64_to_cpu(
 				folder_val->total_items_count);
@@ -3489,20 +3859,55 @@ static int vdfs4_fill_inode(struct inode *inode,
 	return ret;
 }
 
-static u32 calc_compext_table_crc(void *data, int offset, size_t table_len)
+int vdfs4_calc_compext_table_crc(void *data, int offset, size_t table_len,
+				 u32 *calc_crc)
 {
-	struct vdfs4_comp_file_descr *descr = NULL;
-	void *tmp_descr;
-	u32 crc = 0, stored_crc;
+	unsigned char *table = (unsigned char *)data + offset;
+	size_t descr_offset, descr_len;
+	struct vdfs4_comp_file_descr descr;
+	u32 crc;
 
-	tmp_descr = ((char *)data + offset + table_len - sizeof(*descr));
-	descr = tmp_descr;
-	stored_crc = descr->crc;
-	descr->crc = 0;
-	crc = crc32(crc, (char *)data + offset, table_len);
-	descr->crc = stored_crc;
-	return crc;
+	if (unlikely(!calc_crc))
+		return -EINVAL;
+
+	if (unlikely(table_len < sizeof(struct vdfs4_comp_file_descr)))
+		return -EINVAL;
+
+	descr_len = sizeof(struct vdfs4_comp_file_descr);
+	descr_offset = table_len - descr_len;
+	memcpy(&descr, table + descr_offset, descr_len);
+	descr.crc = 0;
+
+	crc = crc32(0, table, table_len - descr_len);
+	crc = crc32(crc, &descr, descr_len);
+
+	*calc_crc = crc;
+
+	return 0;
 }
+
+#ifdef CONFIG_VDFS4_SQUEEZE
+static inline int verity_compext_table_crc(u32 read_crc, void *data, int offset,
+					   size_t table_len, u32 *calc_crc)
+{
+	return 0;
+}
+#else
+static inline int verity_compext_table_crc(u32 read_crc, void *data, int offset,
+					   size_t table_len, u32 *calc_crc)
+{
+	int ret;
+
+	ret = vdfs4_calc_compext_table_crc(data, offset, table_len, calc_crc);
+	if (unlikely(ret)) {
+		VDFS4_WARNING("Failed calc compext table crc(ret:%d, offset:%d, table len:%zu\n",
+			      ret, offset, table_len);
+		return ret;
+	}
+
+	return read_crc != *calc_crc;
+}
+#endif
 
 int vdfs4_prepare_compressed_file_inode(struct vdfs4_inode_info *inode_i)
 {
@@ -3559,7 +3964,7 @@ ERROR_FBC:
 static int vdfs4_init_hw_decompression(struct vdfs4_inode_info *inode_i)
 {
 #ifdef CONFIG_VDFS4_HW_DECOMPRESS_SUPPORT
-	const struct hw_capability hw_cap = get_hw_capability();
+	const struct hw_capability hw_cap = __get_hw_capability();
 
 	if (inode_i->fbc->log_chunk_size > hw_cap.max_size ||
 			inode_i->fbc->log_chunk_size < hw_cap.min_size)
@@ -3576,30 +3981,7 @@ static int vdfs4_init_hw_decompression(struct vdfs4_inode_info *inode_i)
 #endif
 }
 
-#ifdef CONFIG_VDFS4_SQUEEZE
-static int vdfs4_init_squeeze_inode(struct vdfs4_inode_info *inode_i,
-		struct vdfs4_comp_file_descr *descr, void *data)
-{
-	unsigned i, extents_num = le16_to_cpu(descr->extents_num);
-	struct vdfs4_comp_extent *ext = (struct vdfs4_comp_extent *)data;
-
-	inode_i->sci = kmalloc(extents_num *
-					sizeof(struct vdfs4_squeeze_chunk_info), GFP_NOFS);
-	if (!inode_i->sci)
-		return -ENOMEM;
-
-	spin_lock(&inode_i->to_read_lock);
-	for (i = 0; i < extents_num; i++) {
-		inode_i->sci[i].order = le16_to_cpu(ext[i].profiled_prio);
-		if (ext[i].profiled_prio != VDFS4_SQUEEZE_PRIO_NON_PROFILED)
-			list_add_tail(&inode_i->sci[i].list, &inode_i->to_read_list);
-	}
-	spin_unlock(&inode_i->to_read_lock);
-	return 0;
-}
-#endif
-
-int vdfs4_init_file_decompression(struct vdfs4_inode_info *inode_i, int debug)
+int vdfs4_init_file_decompression(struct vdfs4_inode_info *inode_i)
 {
 	struct inode *inode = &inode_i->vfs_inode;
 	struct page **pages;
@@ -3613,6 +3995,10 @@ int vdfs4_init_file_decompression(struct vdfs4_inode_info *inode_i, int debug)
 	unsigned extents_num;
 	unsigned int pages_num, i;
 	void *data = NULL;
+#ifdef CONFIG_VDFS4_SQUEEZE
+	int file_iblock;
+	struct vdfs4_comp_extent *cext;
+#endif
 
 	ret = get_file_descriptor(inode_i, &descr);
 	if (ret)
@@ -3626,20 +4012,13 @@ int vdfs4_init_file_decompression(struct vdfs4_inode_info *inode_i, int debug)
 
 	compr_type = get_comprtype_by_descr(&descr);
 
-	switch (compr_type) {
-	case VDFS4_COMPR_ZLIB:
-		inode_i->fbc->decomp_fn = vdfs4_unpack_chunk_zlib;
-		break;
-	case VDFS4_COMPR_GZIP:
-		inode_i->fbc->decomp_fn = vdfs4_unpack_chunk_gzip;
-		break;
-	case VDFS4_COMPR_LZO:
-		inode_i->fbc->decomp_fn = vdfs4_unpack_chunk_lzo;
-		break;
-	default:
-		if (!debug)
-			return -EOPNOTSUPP;
-		return compr_type;
+	inode_i->fbc->decomp_fn = vdfs4_get_decomp_fn(compr_type);
+	if (!inode_i->fbc->decomp_fn) {
+		VDFS4_ERR("(%s) unsupported compress type(0x%02x%02x%02x%02x)\n",
+			  get_sid_from_inode(inode),
+			  descr.magic[0], descr.magic[1],
+			  descr.magic[2], descr.magic[3]);
+		return -EOPNOTSUPP;
 	}
 
 	inode_i->fbc->compr_type = compr_type;
@@ -3687,9 +4066,11 @@ int vdfs4_init_file_decompression(struct vdfs4_inode_info *inode_i, int debug)
 		inode_i->fbc->hash_len = VDFS4_SHA256_HASH_LEN;
 		break;
 	default:
-		if (!debug)
-			return -EOPNOTSUPP;
-		return (int)descr.magic[0];
+		VDFS4_ERR("(%s) unsupported magic(0x%02x%02x%02x%02x)",
+			  get_sid_from_inode(inode),
+			  descr.magic[0], descr.magic[1],
+			  descr.magic[2], descr.magic[3]);
+		return -EOPNOTSUPP;
 	}
 
 	start_idx = (unsigned long int)((inode_i->fbc->comp_size -
@@ -3715,9 +4096,13 @@ int vdfs4_init_file_decompression(struct vdfs4_inode_info *inode_i, int debug)
 		return -ENOMEM;
 	}
 
-	crc = calc_compext_table_crc(data, start_offset & (PAGE_SIZE - 1),
-			table_size_bytes);
-	if (crc != le32_to_cpu(descr.crc)) {
+	ret = verity_compext_table_crc(le32_to_cpu(descr.crc), data,
+				       start_offset & (PAGE_SIZE - 1),
+				       table_size_bytes, &crc);
+	if (ret == -ENOMEM)
+		goto out;
+
+	if (ret) {
 		struct vdfs4_sb_info *sbi = VDFS4_SB(inode_i->vfs_inode.i_sb);
 
 		VDFS4_ERR("File based decompression crc mismatch: %s",
@@ -3739,6 +4124,24 @@ int vdfs4_init_file_decompression(struct vdfs4_inode_info *inode_i, int debug)
 	inode_i->fbc->log_chunk_size =
 					(size_t)le32_to_cpu(descr.log_chunk_size);
 
+#ifdef CONFIG_VDFS4_SQUEEZE
+	/* for convert from chunk index to file iblock */
+	inode_i->fbc->cext_rmap = kzalloc(sizeof(int) * extents_num, GFP_NOFS);
+	inode_i->fbc->cext_map = kzalloc(sizeof(int) * extents_num, GFP_NOFS);
+	inode_i->fbc->cext_etc = kzalloc(sizeof(int) * extents_num, GFP_NOFS);
+	cext = data + (start_offset & (PAGE_SIZE - 1));
+	for (file_iblock = 0; file_iblock < extents_num; file_iblock++, cext++) {
+		int chunk_idx;
+		chunk_idx = cext->start >> descr.log_chunk_size;
+		inode_i->fbc->cext_rmap[chunk_idx] = file_iblock;
+		inode_i->fbc->cext_map[file_iblock] = chunk_idx;
+		inode_i->fbc->cext_etc[file_iblock] = cext->len_bytes;
+		if (cext->block_index == 0x5458) {	/* XT case */
+			inode_i->fbc->cext_etc[file_iblock] |= 0x80000000;
+		}
+	}
+#endif
+
 	if (inode_i->fbc->hash_fn) {
 		ret = vdfs4_verify_file_signature(inode_i, descr.sign_type, data);
 		if (ret)
@@ -3752,15 +4155,6 @@ int vdfs4_init_file_decompression(struct vdfs4_inode_info *inode_i, int debug)
 
 	inode->i_mapping->a_ops = &vdfs4_tuned_aops;
 	vdfs4_init_hw_decompression(inode_i);
-
-#ifdef CONFIG_VDFS4_SQUEEZE
-	if (is_vdfs4_inode_flag_set(inode, VDFS4_PROFILED_FILE)) {
-		ret = vdfs4_init_squeeze_inode(inode_i, &descr,
-				data + (start_offset & (PAGE_SIZE - 1)));
-		if (ret)
-			goto out;
-	}
-#endif
 
 out:
 	vunmap(data);
@@ -3810,7 +4204,7 @@ int vdfs4_inode_check(struct inode *inode, void *data)
 	if (inode->i_ino != *(__u64 *)data)
 		return 0;
 
-	if (inode->i_state & I_FREEING) {
+	if (inode_state_read_once(inode) & I_FREEING) {
 		*(__u64 *)data |= FREEING_INODE;
 		return 0;
 	}
@@ -3831,7 +4225,7 @@ int vdfs4_inode_set(struct inode *inode, void *data)
 }
 
 struct inode *vdfs4_get_inode_from_record(struct vdfs4_cattree_record *record,
-		struct inode *parent)
+		struct inode *parent, __u64 *inode_no)
 {
 	struct vdfs4_btree *tree;
 	struct vdfs4_sb_info *sbi;
@@ -3852,6 +4246,9 @@ struct inode *vdfs4_get_inode_from_record(struct vdfs4_cattree_record *record,
 	if (tree->btree_type == VDFS4_BTREE_INST_CATALOG)
 		ino += tree->start_ino;
 
+	if (inode_no)
+		*inode_no = ino;
+
 	if (parent)
 		inode = iget5_locked(sbi->sb, (unsigned long)ino, vdfs4_inode_check,
 				vdfs4_inode_set, &ino);
@@ -3863,7 +4260,7 @@ struct inode *vdfs4_get_inode_from_record(struct vdfs4_cattree_record *record,
 		goto exit;
 	}
 
-	if (!(inode->i_state & I_NEW))
+	if (!(inode_state_read_once(inode) & I_NEW))
 		goto exit;
 
 	/* follow hard link */
@@ -3913,16 +4310,22 @@ struct inode *vdfs4_get_inode_from_record(struct vdfs4_cattree_record *record,
 			/* deny_write_access() */
 			atomic_set(&inode->i_writecount, -1);
 
-
 	if (file_rec && (S_ISLNK(inode->i_mode) || S_ISREG(inode->i_mode))) {
 		ret = vdfs4_parse_fork(inode, &file_rec->data_fork);
 		if (ret)
 			goto error_exit;
+
+		if (vdfs4_is_inline_data_inode(inode) &&
+		    vdfs4_is_fast_symlink_inode(inode)) {
+			/* it means using fast symbolic link */
+			inode->i_op =
+				&vdfs4_fast_symlink_inode_operations;
+		}
 	}
 
 	if (inode->i_nlink > 1 && !is_vdfs4_inode_flag_set(inode, HARD_LINK)) {
-		VDFS4_ERR("inode #%lu has nlink=%u but it's not a hardlink!",
-				inode->i_ino, inode->i_nlink);
+		VDFS4_ERR("(%s) inode #%lu has nlink=%u but it's not a hardlink!",
+			  get_sid_from_sbi(sbi), inode->i_ino, inode->i_nlink);
 		ret = -EFAULT;
 		goto error_exit;
 	}
@@ -3944,7 +4347,7 @@ struct inode *vdfs4_get_inode_from_record(struct vdfs4_cattree_record *record,
 		VDFS4_I(inode)->parent_id = le64_to_cpu(key->parent_id);
 	}
 
-#ifdef CONFIG_VDFS4_DEBUG_AUTHENTICATION
+#ifdef CONFIG_VDFS4_DEBUG_AUTHENTICAION
 	VDFS4_I(inode)->informed_about_fail_read = 0;
 #endif
 
@@ -3981,7 +4384,8 @@ error_exit:
  * @return		Returns pointer to inode on success, errno on failure
  */
 
-static struct inode *vdfs4_new_inode(struct inode *dir, umode_t mode)
+static struct inode *vdfs4_new_inode(struct mnt_idmap *idmap,
+		struct inode *dir, umode_t mode)
 {
 	struct super_block *sb = dir->i_sb;
 	struct  vdfs4_sb_info *sbi = VDFS4_SB(sb);
@@ -4011,14 +4415,13 @@ static struct inode *vdfs4_new_inode(struct inode *dir, umode_t mode)
 	if (test_option(sbi, FMASK) && S_ISREG(mode))
 		mode = mode & (umode_t)(~sbi->fmask);
 
-	inode_init_owner(inode, dir, mode);
+	inode_init_owner(idmap, inode, dir, mode);
 
 	set_nlink(inode, 1);
 	inode->i_size = 0;
 	inode->i_generation = le32_to_cpu(vdfs4_sb->exsb.generation);
 	inode->i_blocks = 0;
-	inode->i_mtime = inode->i_atime = inode->i_ctime =
-			current_time(inode);
+	vdfs4_update_ctime_mtime_atime(inode, vdfs4_current_time(inode));
 	atomic_set(&(VDFS4_I(inode)->open_count), 0);
 
 	/* todo actual inheritance mask and mode-dependent masking */
@@ -4027,9 +4430,10 @@ static struct inode *vdfs4_new_inode(struct inode *dir, umode_t mode)
 
 	if (S_ISDIR(mode))
 		inode->i_op = &vdfs4_dir_inode_operations;
-	else if (S_ISLNK(mode))
+	else if (S_ISLNK(mode)) {
 		inode->i_op = &vdfs4_symlink_inode_operations;
-	else
+		inode_nohighmem(inode);
+	} else
 		inode->i_op = &vdfs4_file_inode_operations;
 
 	inode->i_mapping->a_ops = &vdfs4_aops;
@@ -4053,7 +4457,7 @@ static struct inode *vdfs4_new_inode(struct inode *dir, umode_t mode)
 	return inode;
 err_exit:
 	if (vdfs4_free_inode_n(sb->s_fs_info, ino, 1))
-		VDFS4_ERR("can not free inode while handling error");
+		VDFS4_ERR("(%s) can not free inode while handling error", sb->s_id);
 	return ERR_PTR(err);
 }
 
@@ -4066,8 +4470,8 @@ err_exit:
  * @param [in]		nd	Namedata for file
  * @return			Returns 0 on success, errno on failure
  */
-static int vdfs4_create(struct inode *dir, struct dentry *dentry, umode_t mode,
-		bool excl)
+static int vdfs4_create(struct mnt_idmap *idmap, struct inode *dir,
+		struct dentry *dentry, umode_t mode, bool excl)
 {
 	struct super_block *sb = dir->i_sb;
 	struct vdfs4_sb_info *sbi = sb->s_fs_info;
@@ -4088,9 +4492,9 @@ static int vdfs4_create(struct inode *dir, struct dentry *dentry, umode_t mode,
 	if (!saved_name)
 		return -ENOMEM;
 
-	VT_IOPS_START(vt_data, vdfs_trace_iops_create, dentry);
+	VT_IOPS_DENTRY_START(vt_data, vdfs_trace_iops_create, dentry);
 	vdfs4_start_transaction(sbi);
-	inode = vdfs4_new_inode(dir, mode);
+	inode = vdfs4_new_inode(idmap, dir, mode);
 
 	if (IS_ERR(inode)) {
 		kfree(saved_name);
@@ -4118,7 +4522,7 @@ static int vdfs4_create(struct inode *dir, struct dentry *dentry, umode_t mode,
 	vdfs4_cattree_w_unlock(sbi);
 
 #ifdef CONFIG_VDFS4_POSIX_ACL
-	ret = vdfs4_init_acl(inode, dir);
+	ret = vdfs4_init_acl(idmap, inode, dir);
 	if (ret)
 		goto err_unlock;
 #endif
@@ -4132,18 +4536,17 @@ static int vdfs4_create(struct inode *dir, struct dentry *dentry, umode_t mode,
 	if (ret)
 		goto err_unlock;
 
-	vdfs4_assert_i_mutex(dir);
+	vdfs4_assert_inode_lock(dir);
 	dir->i_size++;
 	if (S_ISDIR(inode->i_mode))
 		sbi->folders_count++;
 	else
 		sbi->files_count++;
 
-	dir->i_ctime = current_time(dir);
-	dir->i_mtime = current_time(dir);
+	vdfs4_update_ctime_mtime(dir, vdfs4_current_time(dir));
 	mark_inode_dirty(dir);
 	d_instantiate(dentry, inode);
-#ifdef CONFIG_VDFS4_DEBUG_AUTHENTICATION
+#ifdef CONFIG_VDFS4_DEBUG_AUTHENTICAION
 	VDFS4_I(inode)->informed_about_fail_read = 0;
 #endif
 	unlock_new_inode(inode);
@@ -4180,9 +4583,8 @@ int __vdfs4_write_inode(struct vdfs4_sb_info *sbi, struct inode *inode)
 				strlen(VDFS4_I(inode)->name),
 				VDFS4_BNODE_MODE_RW);
 	if (IS_ERR(record)) {
-		vdfs4_fatal_error(sbi, "fail to update inode %lu", inode->i_ino);
-		vdfs4_record_err_dump_disk(sbi, VDFS4_DEBUG_ERR_INODE_WRITE,
-				inode->i_ino, 0, "fail update inode", NULL, 0);
+		vdfs4_fatal_error(sbi, VDFS4_DEBUG_ERR_INODE_WRITE,
+			inode->i_ino, "fail to update inode %lu", inode->i_ino);
 		return PTR_ERR(record);
 	}
 	vdfs4_fill_cattree_value(inode, record->val);
@@ -4236,13 +4638,14 @@ struct inode *vdfs4_special_iget(struct super_block *sb, unsigned long ino)
 		goto err_exit_no_fail;
 	}
 
-	if (!(inode->i_state & I_NEW))
+	if (!(inode_state_read_once(inode) & I_NEW))
 		goto exit;
 
 	inode->i_mode = 0;
 
 	/* Metadata pages can not be migrated */
-	gfp_mask = (mapping_gfp_mask(inode->i_mapping) & ~(__GFP_RECLAIMABLE|__GFP_MOVABLE));
+	gfp_mask = (mapping_gfp_mask(inode->i_mapping)
+		    & ~(__GFP_RECLAIMABLE|__GFP_MOVABLE));
 	mapping_set_gfp_mask(inode->i_mapping, gfp_mask);
 
 	size = vdfs4_special_file_size(sbi, ino);

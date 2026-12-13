@@ -3,6 +3,7 @@ config VDFS4_FS
 	depends on BLOCK
 	select NLS
 	select CRC32
+	select ZLIB_INFLATE
 	default n
 	help
 	  If you say Y here, you will be able to mount format
@@ -12,14 +13,6 @@ config VDFS4_FS
 	  called vdfs4.
 
 	  If unsure, say N.
-
-config VDFS4_POSIX_ACL
-	bool "VDFS4 Access Control Lists"
-	depends on VDFS4_FS
-	select FS_POSIX_ACL
-	help
-	  POSIX Access Control Lists (ACLs) support permissions for users and
-	  groups beyond the owner/group/world scheme. See man 5 acl for details.
 
 config VDFS4_DEBUG
 	bool "VDFS4 debug support"
@@ -44,7 +37,6 @@ config VDFS4_PERF
 config VDFS4_PANIC_ON_ERROR
 	bool "force kernel panic on fatal errors"
 	depends on VDFS4_FS
-	depends on VDFS4_DEBUG
 	default y
 	help
 	  If you say Y here first disk error or metadata corruption will cause
@@ -82,7 +74,9 @@ config VDFS4_AUTHENTICATION
 	bool "VDFS4 Authentication"
 	depends on VDFS4_FS
 	select MPILIB
+	select CRYPTO_SHA256
 	select VDFS4_META_SANITY_CHECK
+	select CRYPTO_WRAPPER
 	default y
 	help
 	  Protect the vdfs4 superblock, meta, file-based meta and compressed
@@ -109,13 +103,42 @@ config VDFS4_ALLOW_LEGACY_SIGN
 	bool "Allow mounting of partitions with RSA1024 signature"
 	default y
 
+config VDFS4_POSIX_ACL
+	bool "VDFS4 Access Control Lists"
+	depends on VDFS4_FS
+	select FS_POSIX_ACL
+	help
+	  POSIX Access Control Lists (ACLs) support permissions for users and
+	  groups beyond the owner/group/world scheme. See man 5 acl for details.
+
+config VDFS4_FALLOCATE
+	bool "VDFS4 support fallocate"
+	depends on VDFS4_FS
+	default y
+	help
+	For filesystems which support the fallocate system call, preallocation
+	is done quickly by allocating blocks and marking them as uninitialized,
+	requiring no IO to the data blocks.
+	Support fallocate system call in vdfs through the method to use emmc
+	trim feature. so it should be considered about emmc performance impact
+	through latency of emmc latency.
+
+config VDFS4_SW_DECOMP_VM_REUSE
+	bool "VDFS4 SW Decompress VM Reuse"
+	depends on VDFS4_FS
+	default y
+	help
+	  This is an option for reuse vmalloc area of sw decompression.
+	  And  it limits the decompression operation to a maximum configured
+	  number at the same time.
+
 config VDFS4_SQUEEZE
 	depends on VDFS4_FS
 	bool "VDFS4 Squeeze"
 	default n
 
 config VDFS4_SQUEEZE_PROFILING
-	depends on VDFS4_SQUEEZE
+	depends on VDFS4_FS
 	bool "VDFS4 Squeeze - Perform profiling"
 	default n
 
@@ -133,6 +156,15 @@ config VDFS4_TRACE
 	  This is an option for use by developer.
 	  This record each i/o requirement of fs layer and dump.
 
+config VDFS4_DECOMP_TRACE
+	depends on VDFS4_FS
+	depends on (VDFS4_DEBUG || VDFS4_PERF)
+	bool "VDFS4 Decompress tracer"
+	default n
+	help
+	  This is an option for develop mode.
+	  This option support decompression trace in vdfs4.
+
 config VDFS4_LOCK_TRACE
 	depends on VDFS4_FS
 	depends on (VDFS4_DEBUG || VDFS4_PERF)
@@ -141,3 +173,14 @@ config VDFS4_LOCK_TRACE
 	help
 	  This is an option for develop mode.
 	  This option support lock trace in vdfs4.
+
+config VDFS4_IOWAIT_DEBUGGER
+	depends on VDFS4_FS
+	depends on TASK_XACCT
+	depends on TASK_DELAY_ACCT
+	depends on TASK_IO_ACCOUNTING
+	bool "VDFS4 iowait debugger"
+	default n
+	help
+	  This is an option for debugging iowait.
+	  It outputs vlog about iowait.

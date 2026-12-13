@@ -7,15 +7,14 @@
 
 #define LOCK_TIMEOUT (10) //10sec
 
+static atomic_t lock_trace_flag = ATOMIC_INIT(0);
+
 static void lock_timer_cb(struct work_struct *work) {
-	static atomic_t flag = ATOMIC_INIT(0);
 	struct vdfs4_lock_info *info = container_of(to_delayed_work(work),
 					struct vdfs4_lock_info, timer);
 	/* print only once */
-	if (atomic_inc_return(&flag) != 1) {
-		atomic_dec(&flag);
+	if (atomic_xchg(&lock_trace_flag, 1))
 		return;
-	}
 
 	VDFS4_ERR("BlockedLock..!!\n");
 	show_state();
@@ -35,6 +34,9 @@ void vdfs4_register_lock_timer(struct vdfs4_sb_info *sbi,
 	bool rtn;
 	struct vdfs4_lock_info *info = &(sbi->lock_info[type]);
 
+	if (atomic_read(&lock_trace_flag))
+		return;
+
 	if (!info->initialized)
 		init_lock_trace(info);
 
@@ -49,8 +51,11 @@ void vdfs4_unregister_lock_timer(struct vdfs4_sb_info *sbi,
 {
 	struct vdfs4_lock_info *info = &(sbi->lock_info[type]);
 
+	if (atomic_read(&lock_trace_flag))
+		return;
+
 	spin_lock(&info->lock);
 	if (atomic_dec_and_test(&info->lock_count))
-		cancel_delayed_work_sync(&info->timer);
+		cancel_delayed_work(&info->timer);
 	spin_unlock(&info->lock);
 }

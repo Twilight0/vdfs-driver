@@ -22,19 +22,13 @@
 #ifndef _VDFS4_DEBUG_H_
 #define _VDFS4_DEBUG_H_
 
-#ifdef CONFIG_KPI_SYSTEM_SUPPORT
-extern void set_kpi_hw_error(char *prefix, char *msg);
-#else
-#define set_kpi_hw_error(x, y)
-#endif
-
 #include <linux/crc32.h>
 #include <linux/console.h>
 
 extern void console_forbid_async_printk(void);
-extern void  console_flush_messages(void);
 extern void console_permit_async_printk(void);
 
+#ifdef VDFS4_LOG_SEPARATE
 #define VDFS4_PRE_DUMP()\
 	do {\
 		console_forbid_async_printk();\
@@ -47,6 +41,11 @@ extern void console_permit_async_printk(void);
 		_sep_printk_end();\
 		console_permit_async_printk();\
 	} while (0)
+#else
+#define VDFS4_PRE_DUMP()
+#define VDFS4_POST_DUMP()
+#endif
+
 /**
  * @brief		Memory dump.
  * @param [in]	type	Sets debug type (see VDFS4_DBG_*).
@@ -54,15 +53,8 @@ extern void console_permit_async_printk(void);
  * @param [in]	len	Byte count in the dump.
  * @return	void
  */
-#define VDFS4_MDUMP(log_str, buf, len)\
-	do {\
-		VDFS4_NOTICE(log_str);\
-		VDFS4_PRE_DUMP();\
-		print_hex_dump(KERN_ERR, "",\
-				DUMP_PREFIX_ADDRESS, 16, 1, buf, len,\
-				true);\
-		VDFS4_POST_DUMP();\
-	} while (0)
+void vdfs4_memory_dump(const char *desc, const void *buf, size_t len);
+#define VDFS4_MDUMP(log_str, buf, len) vdfs4_memory_dump(log_str, buf, len)
 
 /**
  * @brief		Print error message to kernel ring buffer.
@@ -206,12 +198,18 @@ enum vdfs4_debug_err_k {
 	VDFS4_DEBUG_ERR_BNODE_DIRTY,
 	VDFS4_DEBUG_ERR_BNODE_READ,
 	VDFS4_DEBUG_ERR_BNODE_OFFSET,
+	VDFS4_DEBUG_ERR_BNODE_VALIDATE,
 	VDFS4_DEBUG_ERR_BITMAP_VALIDATE,
 	VDFS4_DEBUG_ERR_BITMAP_FREE,
 	VDFS4_DEBUG_ERR_INODE_UNLINK,
 	VDFS4_DEBUG_ERR_INODE_WRITE,
 	VDFS4_DEBUG_ERR_INODE_EVICT,
 	VDFS4_DEBUG_ERR_ORPHAN,
+	VDFS4_DEBUG_ERR_META_COMMIT,
+	VDFS4_DEBUG_ERR_META_INODE_WRITE,
+	VDFS4_DEBUG_ERR_META_EXSB_SYNC,
+	VDFS4_DEBUG_ERR_TRANSTABLE_COMMIT,
+	VDFS4_DEBUG_ERR_DELAYED_ALLOCATION,
 };
 
 #define VDFS_IMG_VERIFY_MAGIC (0x0DEFACED)
@@ -261,4 +259,5 @@ void vdfs4_print_volume_verification(
 static inline void vdfs4_print_volume_verification(
 		struct vdfs4_sb_info *sbi __attribute__ ((unused))) {}
 #endif
+void vdfs4_print_pages_phy_addr(struct page **pages, unsigned int nr);
 #endif /* _VDFS4_DEBUG_H_ */

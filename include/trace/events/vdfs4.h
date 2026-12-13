@@ -274,7 +274,7 @@ TRACE_EVENT(vdfs4_file_splice_read,
 		__field(	dev_t,	dev			)
 		__field(	ino_t,	ino			)
 		__field(	__u16,	mode		)
-		__field(	__u32,	len			)
+		__field(	size_t,	len			)
 		__field(	__u32,	flags		)
 	),
 
@@ -286,7 +286,7 @@ TRACE_EVENT(vdfs4_file_splice_read,
 		__entry->flags	= flags;
 	),
 
-	TP_printk("dev %d,%d ino %lu mode 0%o len %d flags %x",
+	TP_printk("dev %d,%d ino %lu mode 0%o len %zu flags %x",
 		  MAJOR(__entry->dev), MINOR(__entry->dev),
 		  (unsigned long) __entry->ino,
 		  __entry->mode, __entry->len, __entry->flags)

@@ -26,12 +26,55 @@
 #include "vdfs4.h"
 #include "debug.h"
 #include <linux/lzo.h>
+#include <linux/zstd.h>
 
 #define list_to_page(head) (list_entry((head)->prev, struct page, lru))
 #define list_to_page_index(pos, head, index) \
 	for (pos = list_entry((head)->prev, struct page, lru); \
-		pos->index != index;\
+		page_folio(pos)->index != index;\
 	pos = list_entry((pos)->prev, struct page, lru))
+
+enum compr_type vdfs4_get_comprtype_by_magic(const char *magic, int len)
+{
+	if (!memcmp(magic, VDFS4_COMPR_LZO_FILE_DESCR_MAGIC, len))
+		return VDFS4_COMPR_LZO;
+
+	if (!memcmp(magic, VDFS4_COMPR_ZIP_FILE_DESCR_MAGIC, len))
+		return VDFS4_COMPR_ZLIB;
+
+	if (!memcmp(magic, VDFS4_COMPR_GZIP_FILE_DESCR_MAGIC, len))
+		return VDFS4_COMPR_GZIP;
+
+	if (!memcmp(magic, VDFS4_COMPR_ZSTD_FILE_DESCR_MAGIC, len))
+		return VDFS4_COMPR_ZSTD;
+
+	return -EINVAL;
+}
+
+decomp_fn_t vdfs4_get_decomp_fn(enum compr_type type)
+{
+	decomp_fn_t fn;
+
+	switch (type) {
+	case VDFS4_COMPR_ZLIB:
+		fn = vdfs4_unpack_chunk_zlib;
+		break;
+	case VDFS4_COMPR_GZIP:
+		fn = vdfs4_unpack_chunk_gzip;
+		break;
+	case VDFS4_COMPR_LZO:
+		fn = vdfs4_unpack_chunk_lzo;
+		break;
+	case VDFS4_COMPR_ZSTD:
+		fn = vdfs4_unpack_chunk_zstd;
+		break;
+	default:
+		fn = NULL;
+		break;
+	}
+
+	return fn;
+}
 
 static int sw_decompress(z_stream *strm, char *ibuff, unsigned long ilen,
 	char *obuff, unsigned long olen, int compr_type)
@@ -78,11 +121,7 @@ static void print_uncomp_err_dump_header(char *name, int name_len)
 			task_pid_nr(current));
 	VDFS4_ERR("--------------------------------------------------");
 	VDFS4_ERR("== VDFS4 Debugger - %15s ===== Core : %2d ===="
-#ifdef CONFIG_THREAD_INFO_IN_TASK
-			, VDFS4_VERSION, current->cpu);
-#else
-			, VDFS4_VERSION, current_thread_info()->cpu);
-#endif
+			, VDFS4_VERSION, task_cpu(current));
 	VDFS4_ERR("--------------------------------------------------");
 	VDFS4_ERR("Source image name : %.*s", name_len, name);
 	VDFS4_ERR("--------------------------------------------------");
@@ -151,12 +190,13 @@ void vdfs4_dump_fbc_error(struct vdfs4_inode_info *inode_i, void *packed,
 
 	file_name = kmalloc(VDFS4_FILE_NAME_LEN, GFP_NOFS);
 	if (!file_name)
-		VDFS4_ERR("cannot allocate space for file name\n");
+		VDFS4_WARNING("(NOMEM)(%s) cannot allocate space for file name\n",
+			      get_sid_from_sbi(sbi));
 	else {
 		name_length = snprintf(file_name, VDFS4_FILE_NAME_LEN,
 				"%lu_%.*s_%d_%llu_%d.dump",
 			inode_i->vfs_inode.i_ino,
-			(int)(strlen(fname)),
+			fname_len,
 			fname,
 			(cext->flags & VDFS4_CHUNK_FLAG_UNCOMPR),
 			((extent.first_block +
@@ -171,16 +211,7 @@ void vdfs4_dump_fbc_error(struct vdfs4_inode_info *inode_i, void *packed,
 				(const char *)file_name);
 	}
 dump_to_console:
-
-	/*
-	for (count = 0; count < pages_num; count++)
-		VDFS4_ERR("page index %lu phy addr:0x%llx",
-				pages[count]->index,
-				(long long unsigned int)
-				page_to_phys(pages[count]));
-	*/
-
-	VDFS4_ERR("chunk info:\n\t"
+	VDFS4_WARNING("chunk info:\n\t"
 			"offset = %llu\n\t"
 			"len_bytes = %d\n\t"
 			"blocks_n = %d\n\t"
@@ -221,6 +252,53 @@ static int _unpack_chunk_zlib_gzip(void *src, void *dst, size_t offset,
 	vfree(strm.workspace);
 	return ret;
 }
+
+#ifdef CONFIG_ZSTD_DECOMPRESS
+/*
+ * The raw ZSTD_decompress()/ZSTD_getErrorString() libzstd entry points
+ * declared by linux/zstd_lib.h are compiled into vmlinux but not
+ * exported to modules on this kernel - only the workspace-based
+ * zstd_*_dctx() wrapper API (linux/zstd.h's own lowercase functions) is.
+ */
+int vdfs4_unpack_chunk_zstd(void *src, void *dst, size_t offset,
+		size_t len_bytes, size_t chunk_size)
+{
+	size_t out_len, workspace_size;
+	void *workspace;
+	zstd_dctx *dctx;
+	int ret = 0;
+
+	workspace_size = zstd_dctx_workspace_bound();
+	workspace = vdfs4_vmalloc((unsigned long)workspace_size);
+	if (!workspace)
+		return -ENOMEM;
+
+	dctx = zstd_init_dctx(workspace, workspace_size);
+	if (!dctx) {
+		vfree(workspace);
+		return -ENOMEM;
+	}
+
+	out_len = zstd_decompress_dctx(dctx, dst, chunk_size,
+				  (char *)src + offset, len_bytes);
+	if (zstd_is_error(out_len)) {
+		VDFS4_ERR("ZSTD decomp error(%s,off:%zu,len:%zu,olen:%zu)\n",
+			  zstd_get_error_name(out_len),
+			  offset, len_bytes, chunk_size);
+		ret = -EFAULT;
+	}
+
+	vfree(workspace);
+	return ret;
+}
+#else
+int vdfs4_unpack_chunk_zstd(void *src, void *dst, size_t offset,
+		size_t len_bytes, size_t chunk_size)
+{
+	VDFS4_ERR("This kernel doesn't support zstd decompression\n");
+	return -EINVAL;
+}
+#endif
 
 int vdfs4_unpack_chunk_zlib(void *src, void *dst, size_t offset,
 		size_t len_bytes, size_t chunk_size)

@@ -272,33 +272,228 @@ int vdfs4_exttree_add(struct vdfs4_sb_info *sbi, unsigned long object_id,
 static struct kmem_cache *extents_tree_key_cachep;
 
 /**
- * @brief		Checks and copy layout fork into run time fork.
- * @param [out]	inode	The inode for appropriate run time fork
+ * @brief		Copy layout fork into run time fork.
+ * @param [out]	rfork	Run time fork
  * @param [in]	lfork	Layout fork
- * @return		Returns 0 on success, errno on failure
+ * @return	void
  */
-int vdfs4_parse_fork(struct inode *inode, struct vdfs4_fork *lfork)
+static inline void vdfs4_lfork_to_rfork(struct vdfs4_fork *lfork,
+		struct vdfs4_fork_info *rfork)
+{
+	unsigned int i;
+	/* Caller must check fork, call is_fork_valid(struct vdfs4_fork *) */
+	/* First blanked extent means - no any more valid extents */
+
+	rfork->used_extents = 0;
+	for (i = 0; i < VDFS4_EXTENTS_COUNT_IN_FORK; ++i) {
+		struct vdfs4_iextent *lextent;
+
+		lextent = &lfork->extents[i];
+
+		rfork->extents[i].first_block =
+				le64_to_cpu(lextent->extent.begin);
+		rfork->extents[i].block_count =
+				le32_to_cpu(lextent->extent.length);
+		rfork->extents[i].iblock = le64_to_cpu(lextent->iblock);
+		if (rfork->extents[i].first_block)
+			rfork->used_extents++;
+	}
+}
+
+/*
+ * @brief		Validate inline data fork.
+ * @param [in] fork	Pointer to the fork for validation
+ * @return		Returns 1 if fork is valid, 0 in case of wrong fork
+ */
+static inline int is_inline_data_fork_valid(const struct vdfs4_fork *fork)
+{
+	loff_t size = le64_to_cpu(fork->size_in_bytes);
+
+	if (size > VDFS4_INLINE_DATA_MAX_SIZE) {
+		VDFS4_ERR("invalid inline data size(%llu)\n", size);
+		return 0;
+	}
+
+	return 1;
+}
+
+/*
+ * @brief		Validate compressed inline data fork.
+ * @param [in] fork	Pointer to the fork for validation
+ * @return		Returns 1 if fork is valid, 0 in case of wrong fork
+ */
+static inline int is_comp_inline_data_fork_valid(const struct vdfs4_fork *fork)
+{
+	const struct vdfs4_comp_inline_data *ldata = &fork->comp_inline_data;
+	enum compr_type type;
+
+	/* check size */
+	if (ldata->comp_size > VDFS4_COMP_INLINE_DATA_MAX_SIZE) {
+		VDFS4_ERR("invalid comp inline data size(%u)\n",
+			  ldata->comp_size);
+		return 0;
+	}
+
+	/* check compressor type */
+	type = vdfs4_get_comprtype_by_magic(ldata->comp_type,
+					    sizeof(ldata->comp_type));
+	if (type == -EINVAL) {
+		VDFS4_ERR("invalid comp inline data type(0x%02x%02x%02x)\n",
+			  ldata->comp_type[0], ldata->comp_type[1],
+			  ldata->comp_type[2]);
+		return 0;
+	}
+
+	return 1;
+}
+
+/*
+ * @brief		Validate regular file data fork.
+ * @param [in] sbi      vdfs4 superblock info, used to get volume block count.
+ * @param [in] fork	Pointer to the fork for validation
+ * @return		Returns 1 if fork is valid, 0 in case of wrong fork
+ */
+static inline int is_regular_fork_valid(struct vdfs4_sb_info *sbi,
+					const struct vdfs4_fork *fork)
+{
+	unsigned int ext;
+
+	for (ext = 0; ext < VDFS4_EXTENTS_COUNT_IN_FORK; ext++) {
+		if ((fork->extents[ext].extent.begin +
+				fork->extents[ext].extent.length) >
+				sbi->volume_blocks_count) {
+			VDFS4_ERR("(%s) begin&length is invalid(%u, %llu, %llu)\n",
+				  get_sid_from_sbi(sbi), ext,
+				  fork->extents[ext].extent.begin,
+				  fork->extents[ext].extent.length);
+			return 0;
+		}
+	}
+
+	return 1;
+}
+
+/*
+ * @brief		Validate fork.
+ * @param [in] sbi      vdfs4 superblock info
+ * @param [in] inode	The inode for appropriate fork data
+ * @param [in] fork	Pointer to the fork for validation
+ * @return		Returns 1 if fork is valid, 0 in case of wrong fork
+ */
+static int is_fork_valid(struct vdfs4_sb_info *sbi, struct inode *inode,
+			 const struct vdfs4_fork *fork)
+{
+	int ret;
+
+	if (!fork)
+		goto ERR;
+
+	if (fork->total_blocks_count > sbi->volume_blocks_count) {
+		VDFS4_ERR("(%s) total blks is invalid(%llu)\n",
+			  get_sid_from_sbi(sbi), fork->total_blocks_count);
+		goto ERR;
+	}
+
+	if (vdfs4_is_inline_data_inode(inode))
+		ret = is_inline_data_fork_valid(fork);
+	else if (vdfs4_is_comp_inline_data_inode(inode))
+		ret = is_comp_inline_data_fork_valid(fork);
+	else
+		ret = is_regular_fork_valid(sbi, fork);
+
+	if (ret)
+		return 1;
+
+ERR:
+	if (fork)
+		VDFS4_ERR("%s(%llu) ino(%lu) fork is invalid(sz:%llu,blks:%llu)\n",
+			  get_sid_from_sbi(sbi), sbi->volume_blocks_count,
+			  inode->i_ino, le64_to_cpu(fork->size_in_bytes),
+			  le64_to_cpu(fork->total_blocks_count));
+	else
+		VDFS4_ERR("%s(%llu) ino(%lu) fork is null\n",
+			  get_sid_from_sbi(sbi), sbi->volume_blocks_count,
+			  inode->i_ino);
+	return 0;
+}
+
+static void vdfs4_fill_ifork(struct inode *inode, struct vdfs4_fork *lfork)
 {
 	struct vdfs4_fork_info *ifork = &VDFS4_I(inode)->fork;
-	struct vdfs4_sb_info *sbi = inode->i_sb->s_fs_info;
-
-	if (!is_fork_valid(lfork, sbi))
-		return -EINVAL;
-	inode->i_size = le64_to_cpu(lfork->size_in_bytes);
-	if (S_ISCHR(inode->i_mode) || S_ISBLK(inode->i_mode)) {
-		inode->i_rdev = (dev_t)inode->i_size;
-		inode->i_size = 0;
-	}
 
 	ifork->total_block_count = (u32)le64_to_cpu(lfork->total_blocks_count);
 	ifork->prealloc_block_count = 0;
 	ifork->prealloc_start_block = 0;
 
-	/* VFS expects i_blocks value in sectors*/
-	inode->i_blocks = ((blkcnt_t)ifork->total_block_count) <<
-			(sbi->block_size_shift - 9);
-
 	vdfs4_lfork_to_rfork(lfork, ifork);
+}
+
+static void vdfs4_fill_inline_data(struct inode *inode,
+				   struct vdfs4_fork *lfork)
+{
+	struct vdfs4_inode_info *inode_info = VDFS4_I(inode);
+	loff_t size = le64_to_cpu(lfork->size_in_bytes);
+
+	memset(inode_info->inline_data, 0x00, VDFS4_INLINE_DATA_MAX_SIZE);
+	memcpy(inode_info->inline_data, lfork->inline_data, size);
+
+	if (S_ISLNK(inode->i_mode) && size < VDFS4_INLINE_DATA_MAX_SIZE) {
+		/*
+		 * The i_link's last byte should be NULL.
+		 * So the inline data with max size can not use inode->i_link
+		 */
+		inode->i_link = inode_info->inline_data;
+	}
+}
+
+static void vdfs4_fill_comp_inline_data(struct inode *inode,
+					struct vdfs4_fork *lfork)
+{
+	struct vdfs4_inode_info *inode_info = VDFS4_I(inode);
+	struct vdfs4_comp_inline_data *ldata;
+	struct vdfs4_comp_inline_data_info *idata;
+	enum compr_type type;
+
+	ldata = &lfork->comp_inline_data;
+	idata = &inode_info->comp_inline_data_info;
+
+	memset(idata, 0x00, sizeof(struct vdfs4_comp_inline_data_info));
+	type = vdfs4_get_comprtype_by_magic(ldata->comp_type,
+					    sizeof(ldata->comp_type));
+	idata->decomp_fn = vdfs4_get_decomp_fn(type);
+	idata->comp_size = ldata->comp_size;
+	memcpy(idata->data, ldata->data, VDFS4_COMP_INLINE_DATA_MAX_SIZE);
+}
+
+int vdfs4_parse_fork(struct inode *inode, struct vdfs4_fork *lfork)
+{
+	struct vdfs4_sb_info *sbi = inode->i_sb->s_fs_info;
+	loff_t size;
+	blkcnt_t blocks;
+
+	if (!is_fork_valid(sbi, inode, lfork))
+		return -EINVAL;
+
+	size = le64_to_cpu(lfork->size_in_bytes);
+	blocks = le64_to_cpu(lfork->total_blocks_count);
+
+	/* VFS expects i_blocks value in sectors */
+	inode->i_blocks = blocks << (sbi->block_size_shift - SECTOR_SIZE_SHIFT);
+
+	if (S_ISCHR(inode->i_mode) || S_ISBLK(inode->i_mode)) {
+		inode->i_rdev = (dev_t)size;
+		i_size_write(inode, 0);
+	} else {
+		i_size_write(inode, size);
+	}
+
+	if (vdfs4_is_inline_data_inode(inode))
+		vdfs4_fill_inline_data(inode, lfork);
+	else if (vdfs4_is_comp_inline_data_inode(inode))
+		vdfs4_fill_comp_inline_data(inode, lfork);
+	else
+		vdfs4_fill_ifork(inode, lfork);
+
 	return 0;
 }
 

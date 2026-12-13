@@ -30,7 +30,7 @@ static void print_path_to_object(struct vdfs4_sb_info *sbi, ino_t start_ino)
 	struct inode *inode;
 	char *buffer, *new_buffer = NULL;
 	size_t buffer_len = 1;
-	const char *device = sbi->sb->s_id;
+	const char *device = get_sid_from_sbi(sbi);
 
 	buffer = kzalloc(1, GFP_NOFS);
 	if (!buffer)
@@ -52,7 +52,8 @@ static void print_path_to_object(struct vdfs4_sb_info *sbi, ino_t start_ino)
 		new_buffer = kzalloc(name_len + 1 + buffer_len, GFP_NOFS);
 		if (!new_buffer) {
 			iput(inode);
-			VDFS4_ERR("cannot allocate memory to print a path");
+			VDFS4_WARNING("(NOMEM)(%s) cannot allocate memory to print a path",
+				      device);
 			break;
 		}
 		memcpy(new_buffer, inode_i->name, name_len);
@@ -70,7 +71,7 @@ static void print_path_to_object(struct vdfs4_sb_info *sbi, ino_t start_ino)
 		inode = vdfs4_iget(sbi, next_ino);
 	} while (!IS_ERR(inode));
 
-	VDFS4_WARNING("VDFS4(%s) path : %s", device, buffer);
+	VDFS4_WARNING("(%s) path : %s", device, buffer);
 
 	kfree(buffer);
 }
@@ -95,7 +96,7 @@ int vdfs4_verify_rsa_signature(struct vdfs4_inode_info *inode_i,
 		goto exit;
 
 	ret = rsa_check_signature(pkey, signature, get_sign_length(sign_type),
-			hash, (uint32_t)inode_i->fbc->hash_len, RSA_PADDING_PKCS1_TYPE1);
+			hash, (unsigned int)inode_i->fbc->hash_len, RSA_PADDING_PKCS1_TYPE1);
 
 exit:
 	kfree(hash);
@@ -108,7 +109,7 @@ int vdfs4_verify_superblock_rsa_signature(enum hash_type hash_type,
 		void *signature, rsakey_t *pkey)
 {
 	int ret = 0;
-	uint32_t hash_len = 0;
+	unsigned int hash_len = 0;
 	int sign_len = get_sign_length(sign_type);
 	void *hash = NULL;
 
@@ -146,7 +147,7 @@ int vdfs4_verify_superblock_rsa_signature(enum hash_type hash_type,
 	if (ret)
 		goto exit;
 
-	ret = rsa_check_signature(pkey, signature, (uint32_t)sign_len,
+	ret = rsa_check_signature(pkey, signature, (unsigned int)sign_len,
 		hash, hash_len, RSA_PADDING_PKCS1_TYPE1);
 exit:
 	kfree(hash);
@@ -203,13 +204,14 @@ static int vdfs4_get_and_cmp_hash(struct vdfs4_inode_info *inode_i,
 
 	if (memcmp(hash_orig, hash_calc, hash_len)) {
 		struct vdfs4_sb_info *sbi = VDFS4_SB(inode_i->vfs_inode.i_sb);
+		const char *device = get_sid_from_sbi(sbi);
 
 		if (inode_i->parent_id != 1)
 			print_path_to_object(sbi, inode_i->parent_id);
 
-		VDFS4_ERR("File based decompression - hash mismatch"
-				" for inode - %lu, file name - %s, chunk - %zu",
-				inode_i->vfs_inode.i_ino, INODEI_NAME(inode_i), chunk_idx);
+		VDFS4_ERR("(%s) File based decompression - hash mismatch for inode - %lu, file name - %s, chunk - %zu",
+			  device, inode_i->vfs_inode.i_ino,
+			  INODEI_NAME(inode_i), chunk_idx);
 		VDFS4_MDUMP("Original hash:",
 				hash_orig, hash_len);
 		VDFS4_MDUMP("Calculated hash:",
@@ -294,9 +296,10 @@ int vdfs4_check_hash_meta(struct vdfs4_inode_info *inode_i,
 					(char *)&descr->magic), hash_calc);
 		break;
 	default:
-		VDFS4_ERR("Unsupported layout ver %d (ino %ld)",
-				le16_to_cpu(descr->layout_version),
-				inode_i->vfs_inode.i_ino);
+		VDFS4_ERR("(%s) Unsupported layout ver %d (ino %ld)",
+			  get_sid_from_inode(&(inode_i->vfs_inode)),
+			  le16_to_cpu(descr->layout_version),
+			  inode_i->vfs_inode.i_ino);
 		ret = -EINVAL;
 		break;
 	}
@@ -336,8 +339,9 @@ int vdfs4_verify_file_signature(struct vdfs4_inode_info *inode_i,
 			sign_type);
 
 	if (ret) {
-		VDFS4_ERR("File based decompression RSA signature mismatch."
+		VDFS4_ERR("(%s) File based decompression RSA signature mismatch."
 				"Inode number - %lu, file name - %s",
+				get_sid_from_inode(&(inode_i->vfs_inode)),
 				inode_i->vfs_inode.i_ino, inode_i->name);
 		ret = -EINVAL;
 	}

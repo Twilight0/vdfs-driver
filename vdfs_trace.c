@@ -7,12 +7,14 @@
  * 2017-05-22 : Implement tracer for vfs file_operations.
  * NOTE:
  */
+#include <linux/init.h>
+#include <linux/module.h>
+#include <linux/kernel.h>
 #include <linux/sched.h>
 #include <linux/mount.h>
 #include <linux/list.h>
 #include <linux/list_sort.h>
 #include <linux/fs.h>
-#include <linux/genhd.h>
 #include <linux/uio.h>
 #include <linux/blk_types.h>
 #include <linux/proc_fs.h>
@@ -95,6 +97,16 @@ static int arrange_traced_data(vdfs_trace_data_t *data);
 static void start_trace_data(vdfs_trace_data_t *data);
 static void finish_trace_data(vdfs_trace_data_t *data);
 
+static int __init set_init_mode(char *s)
+{
+	if (!s)
+		return 0;
+	trace_ctrl.onoff = TRACE_ON;
+	pr_info("enable vdfs trace(%s)\n", s);
+	return 0;
+}
+early_param("flash_trace", set_init_mode);
+
 static vdfs_trace_data_t *alloc_trace_data(void)
 {
 	unsigned long flag;
@@ -156,7 +168,9 @@ static void start_trace_data(vdfs_trace_data_t *trace)
 	trace->pid = task_pid_nr(current);
 	trace->ppid = task_ppid_nr(current);
 
-	memcpy(trace->process, current->comm, sizeof(trace->process)-1);
+	strncpy(trace->process, current->comm, VT_NAME_LEN - 1);
+	trace->process[VT_NAME_LEN - 1] = '\0';
+
 	spin_lock_irqsave(&tracing_lock, flag);
 	if (current->vt_rep_idx == 0) {
 		trace->idx = traced_data_cnt;
@@ -175,7 +189,7 @@ static void start_trace_data(vdfs_trace_data_t *trace)
 	}
 	list_add_tail(&trace->list, &_tracing_start_list);
 	spin_unlock_irqrestore(&tracing_lock, flag);
-	trace->start.tv64 = sched_clock();
+	trace->start = ktime_get_ns();
 }
 
 static void finish_trace_data(vdfs_trace_data_t *trace)
@@ -186,7 +200,7 @@ static void finish_trace_data(vdfs_trace_data_t *trace)
 
 	if (!trace)
 		return;
-	trace->end.tv64 = sched_clock();
+	trace->end = ktime_get_ns();
 	if (!VT_IS_FLAG(trace->flags, vt_flag_sublist))
 		current->vt_rep_idx = 0;	/* reset index for resp trace data */
 
@@ -216,7 +230,7 @@ static int traced_data_cmp(void *priv, struct list_head *a,
 
 		_a = VT_ENTRY(a, list);
 		_b = VT_ENTRY(b, list);
-		if (_a->start.tv64 < _b->start.tv64)
+		if (_a->start < _b->start)
 			return 0;
 		else
 			return 1;
@@ -269,6 +283,9 @@ static int arrange_traced_data(vdfs_trace_data_t *data)
 	}
 	spin_unlock_irqrestore(&tracing_lock, flag);
 
+	if (list_empty(&buffer))
+		return 0;
+
 	/* sort extracted tracing data (order by start time) */
 	list_sort(NULL, &buffer, traced_data_cmp);
 	last_entry = VT_LAST_ENTRY(&buffer, list);
@@ -320,8 +337,10 @@ static inline void fill_trace_data(vdfs_trace_data_t *trace,
 	trace->ops_type  = ops_type;
 	target->partno = partno;
 	target->i_ino  = i_ino;
-	if (filename)
-		memcpy(target->filename, filename, sizeof(target->filename) - 1);
+	if (filename) {
+		strncpy(target->filename, filename, VT_NAME_LEN - 1);
+		target->filename[VT_NAME_LEN - 1] = '\0';
+	}
 	target->offset = offset;
 	target->count   = count;
 	target->type    = type;
@@ -333,18 +352,23 @@ static void fill_fops_trace_data(vdfs_trace_data_t *trace,
 			struct inode *inode, struct file *file,
 			loff_t pos, size_t count)
 {
+	unsigned int flags = 0;
+
+	if (file)
+		flags = file->f_flags;
+
 	if (inode && virt_addr_valid(VDFS4_I(inode)->name))
 		fill_trace_data(trace, vdfs_trace_data_fops, ops_type,
 				bd_part->partno, inode->i_ino,
-				VDFS4_I(inode)->name, pos, count, 0);
+				VDFS4_I(inode)->name, pos, count, flags);
 	else if (inode && file && file->f_path.dentry)
 		fill_trace_data(trace, vdfs_trace_data_fops, ops_type,
 				bd_part->partno, inode->i_ino,
-				file->f_path.dentry->d_iname, pos, count, 0);
+				file->f_path.dentry->d_iname, pos, count, flags);
 	else
 		fill_trace_data(trace, vdfs_trace_data_fops, ops_type,
 				bd_part->partno, 0,
-				'\0', pos, count, 0);
+				NULL, pos, count, flags);
 }
 
 /**
@@ -406,23 +430,37 @@ static inline int _is_mmc_dev(struct block_device *bi_bdev)
 		bi_bdev->bd_disk->disk_name, 6));
 }
 
-enum vdfs_trace_ops_type _get_mmc_req_ops_type(u64 cmd_flags)
+static inline enum vdfs_trace_ops_type _get_mmc_req_ops_type(
+						struct request *req)
 {
-	/* refer 'enum rq_flag_bits' */
-	if (cmd_flags & REQ_DISCARD)
-		return vdfs_trace_req_discard;
-	else if ((cmd_flags & (REQ_WRITE|REQ_META)) == (REQ_WRITE|REQ_META))
-		return vdfs_trace_req_write_meta;
-	else if (cmd_flags & REQ_WRITE)
-		return vdfs_trace_req_write;
-	else if (cmd_flags & REQ_FLUSH)
-		return vdfs_trace_req_flush;
-	else if (cmd_flags & REQ_META)
-		return vdfs_trace_req_read_meta;
-	else if (!(cmd_flags & REQ_WRITE))
-		return vdfs_trace_req_read;
-	else
-		return vdfs_trace_req_etc;
+	enum vdfs_trace_ops_type ret;
+
+	/* refer blk_types.h */
+	switch (req_op(req)) {
+	case REQ_OP_DISCARD:
+		ret = vdfs_trace_req_discard;
+		break;
+	case REQ_OP_FLUSH:
+		ret = vdfs_trace_req_flush;
+		break;
+	case REQ_OP_WRITE:
+		if (req->cmd_flags & REQ_META)
+			ret = vdfs_trace_req_write_meta;
+		else
+			ret = vdfs_trace_req_write;
+		break;
+	case REQ_OP_READ:
+		if (req->cmd_flags & REQ_META)
+			ret = vdfs_trace_req_read_meta;
+		else
+			ret = vdfs_trace_req_read;
+		break;
+	default:
+		ret = vdfs_trace_req_etc;
+		break;
+	}
+
+	return ret;
 }
 
 /**
@@ -430,30 +468,34 @@ enum vdfs_trace_ops_type _get_mmc_req_ops_type(u64 cmd_flags)
  * @req:	request of mmc
  *
  */
-void vdfs_trace_insert_req(struct request *req)
+static inline void __vdfs_trace_insert_req(struct request *req, int major)
 {
 	vdfs_trace_data_t *trace;
 
-	req->vdfs_trace_magic = 0x0;
-	req->vdfs_trace_data = NULL;
-
-	if (!req->rq_disk || !req->part)
-		return;
-	if (memcmp(req->rq_disk->disk_name, "mmc", 3))
+	if (major != MMC_BLOCK_MAJOR)
 		return;
 
 	trace = alloc_trace_data();
+	if (!trace)
+		return;
 
-	if (trace) {
-		fill_trace_data(trace, vdfs_trace_data_req,
-				_get_mmc_req_ops_type(req->cmd_flags),
-				req->part->partno, 0, "",
-				req->__sector, 0, req->cmd_flags);
+	fill_trace_data(trace, vdfs_trace_data_req,
+			0, 0, 0, NULL, 0, 0, 0);
+	start_trace_data(trace);
 
-		start_trace_data(trace);
-		req->vdfs_trace_magic = REQ_MAGIC;
-		req->vdfs_trace_data = trace;
-	}
+	req->vdfs_trace_magic = REQ_MAGIC;
+	req->vdfs_trace_data = trace;
+}
+
+void vdfs_trace_insert_req(struct request *req, struct bio *bio)
+{
+	if (trace_ctrl.onoff == TRACE_OFF)
+		return;
+
+	if (!req || !bio || !bio->bi_disk)
+		return;
+
+	__vdfs_trace_insert_req(req, bio->bi_disk->major);
 }
 
 /**
@@ -464,14 +506,22 @@ void vdfs_trace_update_req(struct request *req)
 {
 	vdfs_trace_data_t *trace;
 
-	if (!req)
+	if (trace_ctrl.onoff == TRACE_OFF)
 		return;
-	if (!req->vdfs_trace_data)
+
+	/* consider case that insert req into mmc queue directly */
+	if (!req->vdfs_trace_data && req->rq_disk && req->part)
+		__vdfs_trace_insert_req(req, req->rq_disk->major);
+
+	if (!req->vdfs_trace_data || req->vdfs_trace_magic != REQ_MAGIC)
 		return;
-	if (req->vdfs_trace_magic != REQ_MAGIC)
-		return;
+
 	trace = (vdfs_trace_data_t *)req->vdfs_trace_data;
-	trace->start.tv64 = sched_clock();
+	fill_trace_data(trace, vdfs_trace_data_req,
+			_get_mmc_req_ops_type(req),
+			req->part->partno, 0, NULL,
+			req->__sector, 0, req->cmd_flags);
+	trace->start = ktime_get_ns();
 }
 
 /**
@@ -507,7 +557,7 @@ void vdfs_trace_complete_req(struct request *req, unsigned int nr_bytes)
  *		if 2, non   read-ahead operation.
  *
  */
-vdfs_trace_data_t *vdfs_trace_fault_start(struct vm_area_struct *vma,
+vdfs_trace_data_t *vdfs_trace_fault_start(struct file *file,
 		unsigned long offset, unsigned int pages, unsigned int type)
 {
 	vdfs_trace_data_t *trace;
@@ -515,19 +565,21 @@ vdfs_trace_data_t *vdfs_trace_fault_start(struct vm_area_struct *vma,
 	struct dentry *dentry;
 	struct inode *inode;
 
-	if (!vma->vm_file
-		|| !vma->vm_file->f_path.mnt->mnt_sb
-		|| !vma->vm_file->f_path.mnt->mnt_sb->s_bdev)
+	if (!file ||
+	    !file->f_path.mnt->mnt_sb ||
+	    !file->f_path.mnt->mnt_sb->s_bdev)
 		return NULL;
-	s_bdev = vma->vm_file->f_path.mnt->mnt_sb->s_bdev;
-	dentry = vma->vm_file->f_path.dentry;
-	if (!_is_mmc_dev(s_bdev))
+
+	if (!_is_mmc_dev(file->f_path.mnt->mnt_sb->s_bdev))
 		return NULL;
+
+	s_bdev = file->f_path.mnt->mnt_sb->s_bdev;
+	dentry = file->f_path.dentry;
+	inode = file_inode(file);
 
 	trace = alloc_trace_data();
 
 	if (trace) {
-		struct inode *inode = dentry->d_inode;
 		if (inode && is_vdfs4(inode->i_sb) && VDFS4_I(inode)->name)
 			fill_trace_data(trace, vdfs_trace_data_fault,
 					vdfs_trace_fault,
@@ -577,7 +629,7 @@ void vdfs_trace_decomp_finish(vdfs_trace_data_t *trace,
 			fill_trace_data(trace, vdfs_trace_data_decomp,
 					type,
 					inode->i_sb->s_bdev->bd_part->partno,
-					0, "",
+					0, NULL,
 					offset, chunk_len, use_hash);
 	}
 	finish_trace_data(trace);
@@ -590,12 +642,18 @@ void vdfs_trace_decomp_finish(vdfs_trace_data_t *trace,
  *
  */
 vdfs_trace_data_t *vdfs_trace_iops_start(enum vdfs_trace_ops_type ops_type,
-					 struct dentry *dentry)
+					 struct dentry *dentry,
+					 struct inode *inode)
 {
 	vdfs_trace_data_t *trace = alloc_trace_data();
 
 	if (trace) {
-		if (dentry && dentry->d_inode) {
+		if (inode) {
+			fill_trace_data(trace, vdfs_trace_data_iops, ops_type,
+					inode->i_sb->s_bdev->bd_part->partno,
+					inode->i_ino, VDFS4_I(inode)->name,
+					0, 0, 0);
+		} else if (dentry && dentry->d_inode) {
 			struct inode *inode = dentry->d_inode;
 
 			fill_trace_data(trace, vdfs_trace_data_iops, ops_type,
@@ -607,10 +665,9 @@ vdfs_trace_data_t *vdfs_trace_iops_start(enum vdfs_trace_ops_type ops_type,
 					dentry->d_sb->s_bdev->bd_part->partno,
 					0, dentry->d_iname,
 					0, 0, 0);
-
 		else
 			fill_trace_data(trace, vdfs_trace_data_iops, ops_type,
-					0, 0, "", 0, 0, 0);
+					0, 0, NULL, 0, 0, 0);
 
 		start_trace_data(trace);
 	}
@@ -650,22 +707,23 @@ vdfs_trace_data_t *vdfs_trace_aops_start(
 			break;
 		case vdfs_trace_aops_write_begin:
 			i_info->write_size += len;	/* accrue write size */
+			/* fall through */
 		default:
 			data_pos = pos;
 			data_len = len;
 			break;
 		}
 
-		if (inode && VDFS4_I(inode)->name)
+		if (inode)
 			fill_trace_data(trace, vdfs_trace_data_aops,
 					ops_type,
 					inode->i_sb->s_bdev->bd_part->partno,
-					inode->i_ino, VDFS4_I(inode)->name,
+					inode->i_ino, NULL,
 					data_pos, data_len, is_sync);
 		else
 			fill_trace_data(trace, vdfs_trace_data_aops,
 					ops_type,
-					0, 0, "",
+					0, 0, NULL,
 					data_pos, data_len, is_sync);
 
 		start_trace_data(trace);
@@ -718,7 +776,7 @@ vdfs_trace_data_t *vdfs_trace_sb_start(enum vdfs_trace_ops_type ops,
 		else
 			fill_trace_data(trace, vdfs_trace_data_sb,
 					ops, sb->s_bdev->bd_part->partno,
-					0, "",
+					0, NULL,
 					pos, len, 0);
 
 		start_trace_data(trace);
@@ -741,7 +799,7 @@ vdfs_trace_data_t *vdfs_trace_rpmb_start(unsigned int blocks,
 			return NULL;
 
 		fill_trace_data(trace, vdfs_trace_data_rpmb,
-				vdfs_trace_rpmb_read, 0, 0, "",
+				vdfs_trace_rpmb_read, 0, 0, NULL,
 				read_address, blocks, 0);
 		reading = 0;
 		start_trace_data(trace);
@@ -751,7 +809,7 @@ vdfs_trace_data_t *vdfs_trace_rpmb_start(unsigned int blocks,
 			return NULL;
 
 		fill_trace_data(trace, vdfs_trace_data_rpmb,
-				vdfs_trace_rpmb_write, 0, 0, "",
+				vdfs_trace_rpmb_write, 0, 0, NULL,
 				be16_to_cpu(*((uint16_t *)(buf+504))), blocks, 0);
 
 		start_trace_data(trace);
@@ -821,6 +879,8 @@ static const char *_ops_type_to_str(enum vdfs_trace_ops_type ops_type)
 		return "open";
 	case vdfs_trace_fops_fsync:
 		return "file_fsync";
+	case vdfs_trace_fops_fallocate:
+		return "file_falloc";
 	/* req operations */
 	case vdfs_trace_req_read:
 		return "read";
@@ -873,8 +933,6 @@ static const char *_ops_type_to_str(enum vdfs_trace_ops_type ops_type)
 		return "getxattr";
 	case vdfs_trace_iops_listxattr:
 		return "listxattr";
-	case vdfs_trace_iops_removexattr:
-		return "rmxattr";
 #if 0
 	/* no allocated function for vdfs */
 	case vdfs_trace_iops_permission:
@@ -884,12 +942,10 @@ static const char *_ops_type_to_str(enum vdfs_trace_ops_type ops_type)
 	case vdfs_trace_iops_getattr:
 		return "getattr";
 	/* use kernel general function (not vdfs own)*/
-	case vdfs_trace_iops_follow_link:
+	case vdfs_trace_iops_get_link:
 		return "fol_link";
 	case vdfs_trace_iops_readlink:
 		return "readlink";
-	case vdfs_trace_iops_put_link:
-		return "putlink";
 #endif
 	/* address operations */
 	case vdfs_trace_aops_readpage:
@@ -967,6 +1023,7 @@ static const char _ops_func_to_char(enum vdfs_trace_ops_type ops_type,
 	case vdfs_trace_rpmb_read:
 		return 'R';
 	case vdfs_trace_fops_write_iter:
+	case vdfs_trace_fops_fallocate:
 	case vdfs_trace_req_write:
 	case vdfs_trace_req_write_meta:
 	case vdfs_trace_iops_create:
@@ -979,7 +1036,6 @@ static const char _ops_func_to_char(enum vdfs_trace_ops_type ops_type,
 	case vdfs_trace_iops_rename:
 	case vdfs_trace_iops_setattr:
 	case vdfs_trace_iops_setxattr:
-	case vdfs_trace_iops_removexattr:
 	case vdfs_trace_aops_writepage:
 	case vdfs_trace_aops_writepages:
 	case vdfs_trace_aops_write_begin:
@@ -1012,8 +1068,6 @@ static int _trace_data_to_str(char *buffer,
 {
 	unsigned int us;
 	int len = 0;
-	int partno = 0;
-	char *file_name = NULL;
 	loff_t offset, count;
 	unsigned int countK = 0, countB = 0;
 	char type = 'F';	/* B(block), F(file),C(compressed : file base) */
@@ -1042,6 +1096,14 @@ static int _trace_data_to_str(char *buffer,
 
 	/* [ops_func + ] */
 	switch (trace->data_type) {
+	case vdfs_trace_data_fops:
+		if ((trace->ops_type == vdfs_trace_fops_open) &&
+		    (trace->data.target.type & O_TRUNC))
+			/* File Open Flags : T(Trunk) */
+			len += snprintf(buffer + len, size - len - 1, "[T]");
+		else
+			len += snprintf(buffer + len, size - len - 1, "[-]");
+		break;
 	case vdfs_trace_data_fault:
 	case vdfs_trace_data_aops:
 		if (trace->data.fault.type == 0)
@@ -1057,7 +1119,7 @@ static int _trace_data_to_str(char *buffer,
 				((trace->data.hw_decomp.use_hash == 1) ?
 				'H' : 'N'));
 		break;
-	default:	/* fops, req, iops, fstype, rpmb, writeback, pivot */
+	default:	/* req, iops, fstype, rpmb, writeback, pivot */
 		len += snprintf(buffer + len, size - len - 1, "[-]");
 		break;
 	}
@@ -1110,12 +1172,12 @@ static int _trace_data_to_str(char *buffer,
 	switch (trace->data_type) {
 	case vdfs_trace_data_decomp:
 		type   = 'C';
+		/* fall through */
 	case vdfs_trace_data_fops:
 		countK = count >> 10;
 		countB = count % 1024;
 		break;
 	case vdfs_trace_data_req:
-		offset = offset << 9;
 		countK = count  >> 10;
 		countB = count  % 1024;
 		type   = 'B';
@@ -1144,6 +1206,7 @@ static int _trace_data_to_str(char *buffer,
 #endif
 				goto no_print;
 			}
+			/* fall through */
 		case vdfs_trace_aops_writepage:
 			offset = 0;	/* no meaning in aops_writepage(s) */
 			countK = count >> 10;
@@ -1206,7 +1269,7 @@ void vdfs_trace_clear_buffer(void)
 
 #define PRIVATE_BUF_SIZE (4096)
 #define MAX_LINE_LEN (256)
-static ssize_t proc_vdfs_trace_open(struct inode *inode, struct file *file)
+static int proc_vdfs_trace_open(struct inode *inode, struct file *file)
 {
 	file->private_data = kmalloc(PRIVATE_BUF_SIZE, GFP_KERNEL);
 	if (file->private_data)
@@ -1227,7 +1290,7 @@ static ssize_t proc_vdfs_trace_write(struct file *file,
 {
 	ssize_t ret = 0;
 	unsigned long flag;
-	char *token, *name, *value = NULL;
+	char *name, *value = NULL;
 	char buffer[MAX_LINE_LEN] = {0,}, *pbuffer = buffer;
 	char *help_msg = "[usage : echo options > vdfs_trace]\n"
 		" - option list -\n"
@@ -1296,7 +1359,7 @@ reread:
 	if (!(*ppos))	/* first read case */
 		previous = &_traced_list;
 	else
-		previous = &((vdfs_trace_data_t *)((unsigned int)(*ppos)))->list;
+		previous = &((vdfs_trace_data_t *)(uintptr_t)*ppos)->list;
 
 	spin_lock_irq(&vdfs_trace_lock);
 	rtn = wait_event_interruptible_lock_irq(vdfs_trace_wait,
@@ -1307,8 +1370,6 @@ reread:
 	}
 
 	list_for_each(p, previous) {
-		int len;
-
 		if (p == &_traced_list) {
 			current_buf = VT_LAST_ENTRY(&_traced_list, list);
 			break;
@@ -1324,7 +1385,7 @@ reread:
 	}
 	spin_unlock_irq(&vdfs_trace_lock);
 	copy_to_user(buf, private_buf, rtn);
-	*ppos = (loff_t)((unsigned int)current_buf);
+	*ppos = (loff_t)(uintptr_t)current_buf;
 	if (!rtn)
 		goto reread;
 	return rtn;
@@ -1364,7 +1425,7 @@ static ssize_t proc_vdfs_trace_dbg_read(struct file *file, char __user *buf,
 	spin_unlock_irqrestore(&tracing_lock, flag);
 
 	len += snprintf(buffer+len, sizeof(buffer)-1,
-			"vdfs_trace_data_t size : %d bytes, list length : %d\n",
+			"vdfs_trace_data_t size : %zu bytes, list length : %d\n",
 			sizeof(vdfs_trace_data_t), TRACE_LIMIT);
 	len += snprintf(buffer+len, sizeof(buffer)-1,
 			"_tracing_start_list size : %u\n", tracing_start_cnt);
@@ -1392,4 +1453,4 @@ static int __init vdfs_trace_init(void)
 	proc_create("vdfs_trace_dbg", S_IRUSR, NULL, &proc_vdfs_trace_dbg_fops);
 	return 0;
 }
-module_init(vdfs_trace_init)
+module_init(vdfs_trace_init);

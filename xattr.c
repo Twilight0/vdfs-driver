@@ -64,7 +64,8 @@ static int xattrtree_insert(struct vdfs4_btree *tree, u64 object_id,
 	/* Consider that value has preceding one byte of length */
 	if (name_len >= VDFS4_XATTR_NAME_MAX_LEN ||
 			val_len >= VDFS4_XATTR_VAL_MAX_LEN - 1) {
-		VDFS4_ERR("xattr name or val too long");
+		VDFS4_ERR("(%s) xattr name or val too long",
+			  get_sid_from_sbi(tree->sbi));
 		return -EINVAL;
 	}
 	insert_data = kzalloc(tree->max_record_len, GFP_NOFS);
@@ -285,7 +286,35 @@ struct posix_acl *vdfs4_get_acl(struct inode *inode, int type)
 	return acl;
 }
 
-int vdfs4_set_acl(struct inode *inode, struct posix_acl *acl, int type)
+/*
+ * inode_operations split the old single get_acl hook in two: get_inode_acl()
+ * is the permission-check fast path and may be called under RCU (rcu=true),
+ * where it must not block; get_acl() is the full idmap+dentry version used
+ * for explicit ACL retrieval (e.g. getxattr). vdfs4_get_acl() always takes
+ * a mutex, so the RCU case just bails with -ECHILD to make the VFS retry
+ * outside RCU mode.
+ */
+struct posix_acl *vdfs4_get_inode_acl(struct inode *inode, int type, bool rcu)
+{
+	if (rcu)
+		return ERR_PTR(-ECHILD);
+	return vdfs4_get_acl(inode, type);
+}
+
+struct posix_acl *vdfs4_i_op_get_acl(struct mnt_idmap *idmap,
+		struct dentry *dentry, int type)
+{
+	return vdfs4_get_acl(d_inode(dentry), type);
+}
+
+int vdfs4_i_op_set_acl(struct mnt_idmap *idmap, struct dentry *dentry,
+		struct posix_acl *acl, int type)
+{
+	return vdfs4_set_acl(idmap, d_inode(dentry), acl, type);
+}
+
+int vdfs4_set_acl(struct mnt_idmap *idmap, struct inode *inode,
+		struct posix_acl *acl, int type)
 {
 	struct vdfs4_sb_info *sbi = VDFS4_SB(inode->i_sb);
 	const char *name;
@@ -297,8 +326,9 @@ int vdfs4_set_acl(struct inode *inode, struct posix_acl *acl, int type)
 	case ACL_TYPE_ACCESS:
 		name = XATTR_NAME_POSIX_ACL_ACCESS;
 		if (acl) {
-			ret = posix_acl_equiv_mode(acl, &inode->i_mode);
-			if (ret < 0)
+			ret = posix_acl_update_mode(idmap, inode,
+						    &inode->i_mode, &acl);
+			if (ret)
 				return ret;
 		}
 		break;
@@ -316,12 +346,19 @@ int vdfs4_set_acl(struct inode *inode, struct posix_acl *acl, int type)
 		if (size > VDFS4_XATTR_VAL_MAX_LEN)
 			return -ERANGE;
 		data = kmalloc(size, GFP_NOFS);
-		if (!data)
-			return -ENOMEM;
-		ret = posix_acl_to_xattr(&init_user_ns, acl, data, size);
-		if (ret < 0)
+		if (!data) {
+			ret = -ENOMEM;
 			goto err_encode;
+		}
+		ret = posix_acl_to_xattr(&init_user_ns, acl, data, size);
+		if (ret < 0) {
+			kfree(data);
+			data = NULL;
+			size = 0;
+			goto err_encode;
+		}
 		size = (size_t)ret;
+		ret = 0;
 	}
 
 	vdfs4_start_transaction(sbi);
@@ -335,7 +372,7 @@ int vdfs4_set_acl(struct inode *inode, struct posix_acl *acl, int type)
 	}
 	mutex_w_unlock(sbi->xattr_tree->rw_tree_lock);
 	if (!ret) {
-		inode->i_ctime = current_time(inode);
+		inode_set_ctime_to_ts(inode, vdfs4_current_time(inode));
 		mark_inode_dirty(inode);
 	}
 	vdfs4_stop_transaction(sbi);
@@ -350,6 +387,8 @@ static int vdfs4_get_acl_xattr(struct inode *inode, int type,
 				void *buffer, size_t size)
 {
 	struct posix_acl *acl;
+	void *xattr_value;
+	size_t real_size;
 	int ret;
 
 	if (!IS_POSIXACL(inode) || S_ISLNK(inode->i_mode))
@@ -359,13 +398,34 @@ static int vdfs4_get_acl_xattr(struct inode *inode, int type,
 		return PTR_ERR(acl);
 	if (!acl)
 		return -ENODATA;
-	ret = posix_acl_to_xattr(&init_user_ns, acl, buffer, size);
+
+	real_size = posix_acl_xattr_size((int)acl->a_count);
+	xattr_value = kmalloc(real_size, GFP_KERNEL);
+	if (!xattr_value) {
+		posix_acl_release(acl);
+		return -ENOMEM;
+	}
+	ret = posix_acl_to_xattr(&init_user_ns, acl, xattr_value, real_size);
 	posix_acl_release(acl);
+	if (ret < 0) {
+		kfree(xattr_value);
+		return ret;
+	}
+	real_size = (size_t)ret;
+
+	ret = (int)real_size;
+	if (buffer) {
+		if (real_size > size)
+			ret = -ERANGE;
+		else
+			memcpy(buffer, xattr_value, real_size);
+	}
+	kfree(xattr_value);
 	return ret;
 }
 
-static int vdfs4_set_acl_xattr(struct inode *inode, int type,
-				const void *value, size_t size)
+static int vdfs4_set_acl_xattr(struct mnt_idmap *idmap, struct inode *inode,
+				int type, const void *value, size_t size)
 {
 	struct posix_acl *acl;
 	int ret = 0;
@@ -374,7 +434,7 @@ static int vdfs4_set_acl_xattr(struct inode *inode, int type,
 		return -EOPNOTSUPP;
 	if (type == ACL_TYPE_DEFAULT && !S_ISDIR(inode->i_mode))
 		return value ? -EACCES : 0;
-	if (!inode_owner_or_capable(inode))
+	if (!inode_owner_or_capable(idmap, inode))
 		return -EPERM;
 	acl = posix_acl_from_xattr(&init_user_ns, value, size);
 	if (IS_ERR(acl))
@@ -382,12 +442,13 @@ static int vdfs4_set_acl_xattr(struct inode *inode, int type,
 	if (acl)
 		ret = posix_acl_valid(inode->i_sb->s_user_ns, acl);
 	if (!ret)
-		ret = vdfs4_set_acl(inode, acl, type);
+		ret = vdfs4_set_acl(idmap, inode, acl, type);
 	posix_acl_release(acl);
 	return ret;
 }
 
-int vdfs4_init_acl(struct inode *inode, struct inode *dir)
+int vdfs4_init_acl(struct mnt_idmap *idmap, struct inode *inode,
+		struct inode *dir)
 {
 	struct posix_acl *default_acl = NULL, *acl = NULL;
 	int error;
@@ -397,12 +458,12 @@ int vdfs4_init_acl(struct inode *inode, struct inode *dir)
 		return error;
 
 	if (default_acl) {
-		error = vdfs4_set_acl(inode, default_acl, ACL_TYPE_DEFAULT);
+		error = vdfs4_set_acl(idmap, inode, default_acl, ACL_TYPE_DEFAULT);
 		posix_acl_release(default_acl);
 	}
 	if (acl) {
 		if (!error)
-			error = vdfs4_set_acl(inode, acl, ACL_TYPE_ACCESS);
+			error = vdfs4_set_acl(idmap, inode, acl, ACL_TYPE_ACCESS);
 		posix_acl_release(acl);
 	}
 	return error;
@@ -415,8 +476,8 @@ static int vdfs4_get_acl_xattr(struct inode *inode, int type,
 	return -EOPNOTSUPP;
 }
 
-static int vdfs4_set_acl_xattr(struct inode *inode, int type,
-				const void *value, size_t size)
+static int vdfs4_set_acl_xattr(struct mnt_idmap *idmap, struct inode *inode,
+				int type, const void *value, size_t size)
 {
 	return -EOPNOTSUPP;
 }
@@ -462,12 +523,12 @@ int vdfs4_xattrtree_remove_all(struct vdfs4_btree *tree, u64 object_id)
 	return ret;
 }
 
-int vdfs4_setxattr(struct dentry *dentry, const char *name, const void *value,
-		size_t size, int flags)
+static int vdfs4_setxattr(struct mnt_idmap *idmap, struct inode *inode,
+			  const char *name,
+			  const void *value, size_t size, int flags)
 {
 	int ret = 0;
 	struct vdfs4_xattrtree_record *record;
-	struct inode *inode = dentry->d_inode;
 	struct vdfs4_sb_info *sbi = VDFS4_SB(inode->i_sb);
 
 	VT_PREPARE_PARAM(vt_data);
@@ -484,11 +545,13 @@ int vdfs4_setxattr(struct dentry *dentry, const char *name, const void *value,
 		return -EOPNOTSUPP;
 
 	if (!strcmp(name, XATTR_NAME_POSIX_ACL_DEFAULT))
-		return vdfs4_set_acl_xattr(inode, ACL_TYPE_DEFAULT, value, size);
+		return vdfs4_set_acl_xattr(idmap, inode, ACL_TYPE_DEFAULT,
+				value, size);
 	if (!strcmp(name, XATTR_NAME_POSIX_ACL_ACCESS))
-		return vdfs4_set_acl_xattr(inode, ACL_TYPE_ACCESS, value, size);
+		return vdfs4_set_acl_xattr(idmap, inode, ACL_TYPE_ACCESS,
+				value, size);
 
-	VT_IOPS_START(vt_data, vdfs_trace_iops_setxattr, dentry);
+	VT_IOPS_INODE_START(vt_data, vdfs_trace_iops_setxattr, inode);
 	vdfs4_start_transaction(sbi);
 	mutex_w_lock(sbi->xattr_tree->rw_tree_lock);
 
@@ -521,12 +584,13 @@ int vdfs4_setxattr(struct dentry *dentry, const char *name, const void *value,
 	}
 
 insert_xattr:
-	ret = xattrtree_insert(sbi->xattr_tree, inode->i_ino, name, size,
-			value);
+	if (value)
+		ret = xattrtree_insert(sbi->xattr_tree, inode->i_ino,
+				       name, size, value);
 exit:
 	mutex_w_unlock(sbi->xattr_tree->rw_tree_lock);
 	if (!ret) {
-		inode->i_ctime = current_time(inode);
+		inode_set_ctime_to_ts(inode, vdfs4_current_time(inode));
 		mark_inode_dirty(inode);
 	}
 	vdfs4_stop_transaction(sbi);
@@ -540,11 +604,10 @@ static inline u64 get_disk_inode_no(struct inode *inode)
 	return result;
 }
 
-ssize_t vdfs4_getxattr(struct dentry *dentry, const char *name, void *buffer,
-		size_t buf_size)
+static int vdfs4_getxattr(struct inode *inode, const char *name,
+			  void *buffer, size_t buf_size)
 {
 	struct vdfs4_xattrtree_record *record;
-	struct inode *inode = dentry->d_inode;
 	struct super_block *sb = inode->i_sb;
 	struct vdfs4_sb_info *sbi = sb->s_fs_info;
 	ssize_t size;
@@ -572,7 +635,7 @@ ssize_t vdfs4_getxattr(struct dentry *dentry, const char *name, void *buffer,
 	if (btree->btree_type != VDFS4_BTREE_INST_XATTR)
 		mutex_r_lock(btree->rw_tree_lock);
 
-	VT_IOPS_START(vt_data, vdfs_trace_iops_getxattr, dentry);
+	VT_IOPS_INODE_START(vt_data, vdfs_trace_iops_getxattr, inode);
 	record = vdfs4_xattrtree_find(btree, get_disk_inode_no(inode), name,
 			VDFS4_BNODE_MODE_RO);
 
@@ -602,29 +665,6 @@ exit:
 	return size;
 }
 
-
-int vdfs4_removexattr(struct dentry *dentry, const char *name)
-{
-	struct inode *inode = dentry->d_inode;
-	struct vdfs4_sb_info *sbi = VDFS4_SB(inode->i_sb);
-	int ret = 0;
-
-	VT_PREPARE_PARAM(vt_data);
-	if (strcmp(name, "") == 0)
-		return -EINVAL;
-
-	VT_IOPS_START(vt_data, vdfs_trace_iops_removexattr, dentry);
-	vdfs4_start_transaction(sbi);
-	mutex_w_lock(sbi->xattr_tree->rw_tree_lock);
-
-	ret = xattrtree_remove_record(sbi->xattr_tree, inode->i_ino, name);
-
-	mutex_w_unlock(sbi->xattr_tree->rw_tree_lock);
-	vdfs4_stop_transaction(sbi);
-	VT_FINISH(vt_data);
-	return ret;
-}
-
 ssize_t vdfs4_listxattr(struct dentry *dentry, char *buffer, size_t buf_size)
 {
 	struct inode *inode = dentry->d_inode;
@@ -644,7 +684,7 @@ ssize_t vdfs4_listxattr(struct dentry *dentry, char *buffer, size_t buf_size)
 
 	if (btree->btree_type != VDFS4_BTREE_INST_XATTR)
 		mutex_r_lock(btree->rw_tree_lock);
-	VT_IOPS_START(vt_data, vdfs_trace_iops_listxattr, dentry);
+	VT_IOPS_DENTRY_START(vt_data, vdfs_trace_iops_listxattr, dentry);
 	record = xattrtree_get_first_record(btree, disk_ino_no,
 			VDFS4_BNODE_MODE_RO);
 
@@ -727,3 +767,36 @@ int vdfs4_init_security_xattrs(struct inode *inode,
 
 	return ret;
 }
+
+static int vdfs4_xattr_generic_get(const struct xattr_handler *handler,
+		struct dentry *unused, struct inode *inode,
+		const char *name, void *buffer, size_t size)
+{
+	return vdfs4_getxattr(inode, name, buffer, size);
+}
+
+static int vdfs4_xattr_generic_set(const struct xattr_handler *handler,
+		struct mnt_idmap *idmap,
+		struct dentry *unused, struct inode *inode,
+		const char *name, const void *value, size_t size, int flags)
+{
+	return vdfs4_setxattr(idmap, inode, name, value, size, flags);
+}
+
+const struct xattr_handler vdfs4_xattr_handler = {
+	.prefix	= "",	/* catch all */
+	.get	= vdfs4_xattr_generic_get,
+	.set	= vdfs4_xattr_generic_set,
+};
+
+/*
+ * system.posix_acl_access/default no longer go through registered
+ * xattr_handlers - the VFS now special-cases those names in
+ * vfs_getxattr()/vfs_setxattr() and calls i_op->get_acl()/set_acl()
+ * directly, so there is nothing to list here for them any more.
+ */
+/* xattr handlers */
+const struct xattr_handler *vdfs4_xattr_handlers[] = {
+	&vdfs4_xattr_handler,
+	NULL
+};

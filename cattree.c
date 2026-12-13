@@ -136,7 +136,8 @@ static int temp_fill_record(struct vdfs4_bnode *bnode, int pos,
 	VDFS4_BUG_ON(!record->key, bnode->host->sbi);
 	if (IS_ERR(record->key)) {
 		kfree(record);
-		VDFS4_ERR("unable to get record");
+		VDFS4_ERR("(%s) Can't get record\n",
+			   get_sid_from_sbi(bnode->host->sbi));
 		VDFS4_BUG(bnode->host->sbi);
 	}
 
@@ -276,11 +277,11 @@ struct vdfs4_cattree_record *vdfs4_cattree_find_hlink(struct vdfs4_btree *btree,
 struct vdfs4_cattree_key *vdfs4_alloc_cattree_key(int name_len,
 		u8 record_type)
 {
-	u32 record_len = 0;
+	size_t record_len = 0;
 	struct vdfs4_cattree_key *form_key;
-	u32 key_len = sizeof(form_key->gen_key) + sizeof(form_key->parent_id) +
-		sizeof(form_key->object_id) + sizeof(form_key->record_type) +
-		sizeof(form_key->name_len) + (u32)name_len;
+	size_t key_len = sizeof(form_key->gen_key) + sizeof(form_key->parent_id)
+		+ sizeof(form_key->object_id) + sizeof(form_key->record_type)
+		+ sizeof(form_key->name_len) + (u32)name_len;
 
 	key_len = ALIGN(key_len, 8);
 

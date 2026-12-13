@@ -185,16 +185,15 @@ static void fsm_dump_state(struct vdfs4_fsm_info *fsm)
 	int order, nodes;
 	__u64 blocks;
 
-	pr_info("VDFS4(%s): free blocks: %lld reserved: %lld "
-		"next free: %lld untracked: %lld+%lld nodes: %u+%u",
-		fsm->sbi->sb->s_id,
-		fsm->sbi->free_blocks_count,
-		fsm->sbi->reserved_blocks_count,
-		fsm->next_free_blocks,
-		fsm->untracked_blocks,
-		fsm->untracked_next_free,
-		fsm->free_area_nodes,
-		fsm->next_free_nodes);
+	VDFS4_INFO("(%s): free blocks: %lld reserved: %lld next free: %lld untracked: %lld+%lld nodes: %u+%u",
+		   get_sid_from_sbi(fsm->sbi),
+		   fsm->sbi->free_blocks_count,
+		   fsm->sbi->reserved_blocks_count,
+		   fsm->next_free_blocks,
+		   fsm->untracked_blocks,
+		   fsm->untracked_next_free,
+		   fsm->free_area_nodes,
+		   fsm->next_free_nodes);
 
 	for (order = 0; order <= VDFS4_FSM_MAX_ORDER; order++) {
 		blocks = 0;
@@ -374,12 +373,10 @@ static void fsm_add_free_space(struct vdfs4_fsm_info *fsm,
 		cur = container_of(*p, struct fsm_node, node);
 
 		if (fsm_intersects(cur, start, (u32)length)) {
-			vdfs4_fatal_error(fsm->sbi, "freeing already free "
+			vdfs4_fatal_error(fsm->sbi, VDFS4_DEBUG_ERR_BITMAP_FREE,
+					0, "freeing already free "
 					"space: %lld +%lld, %lld +%d",
 					start, length, cur->start, cur->length);
-			vdfs4_record_err_dump_disk(fsm->sbi,
-					VDFS4_DEBUG_ERR_BITMAP_FREE,
-					0, 0, "freeing already free", NULL, 0);
 			return;
 		}
 
@@ -459,47 +456,81 @@ fsm_append_free_space(struct vdfs4_fsm_info *fsm, struct fsm_node *last,
 	return node;
 }
 
-static int fsm_discard_free_space(struct vdfs4_fsm_info *fsm,
-				  struct fsm_node *cur)
+/**
+ * @brief				Increase erase_blocks_counters
+ * @param [in]	fsm			FSM information structure.
+ * @param [in]	block_offset		Physical number of first block of
+ *					block chunk.
+ * @param [in]	length_in_blocks	Blocks count.
+ * @return	void
+ */
+static void fsm_inc_erase_blocks_counters(struct vdfs4_fsm_info *fsm,
+				__u64 block_offset, __u32 length_in_blocks)
 {
-	int rtn;
-	unsigned int i;
-	__u64 total_size = fsm->sbi->volume_blocks_count * fsm->sbi->block_size;
+	struct vdfs4_sb_info *sbi = fsm->sbi;
+	__u32 i;
+	__u64 erase_block_num;
 
-	for (i = 0; i < cur->length; i++) {
-		__u64 index = cur->start + i;
-		__u64 erase_block_num = index
-			>> fsm->sbi->log_erase_block_size_in_blocks;
+	for (i = 0; i < length_in_blocks; i++) {
+		erase_block_num = (block_offset + i)
+			>> sbi->log_erase_block_size_in_blocks;
 
-		if (!--fsm->sbi->erase_blocks_counters[erase_block_num]) {
-			u64 erase_blk_size_in_sector = 1llu <<
-				(fsm->sbi->log_erase_block_size
-				 - SECTOR_SIZE_SHIFT);
-			u64 last_block = ((erase_block_num <<
-					   fsm->sbi->log_erase_block_size)
-					  + fsm->sbi->erase_block_size);
+		if (sbi->erase_blocks_counters[erase_block_num] ==
+		    VDFS4_DELAYED_DISCARD_MAGIC) {
+			/* The magic value means zero but discard not yet */
+			sbi->erase_blocks_counters[erase_block_num] = 1;
+			continue;
+		}
 
-			if (last_block > total_size)
-				continue;
+		sbi->erase_blocks_counters[erase_block_num]++;
 
-			rtn = blkdev_issue_discard(fsm->sbi->sb->s_bdev,
-				   erase_block_num * erase_blk_size_in_sector,
-				   erase_blk_size_in_sector, GFP_NOFS, 0);
-
-			VDFS4_INFO("discard %s : %d %llu %llu\n",
-				   fsm->sbi->sb->s_id, rtn,
-				   erase_block_num, erase_blk_size_in_sector);
-
-			if (rtn && rtn != -EOPNOTSUPP) {
-				VDFS4_ERR("discard %s : %d %llu %llu",
-					  fsm->sbi->sb->s_id, rtn,
-					  erase_block_num,
-					  erase_blk_size_in_sector);
-				VDFS4_BUG(fsm->sbi);
-			}
+		if (sbi->erase_blocks_counters[erase_block_num] >
+		    sbi->erase_block_size_in_blocks) {
+			VDFS4_ERR("Invalid erase_blocks_counters(%s: %u(max:%u))\n",
+				  get_sid_from_sbi(sbi),
+				  sbi->erase_blocks_counters[erase_block_num],
+				  sbi->erase_block_size_in_blocks);
+			VDFS4_BUG(sbi);
 		}
 	}
-	return rtn;
+}
+
+/**
+ * @brief				Decrease erase_blocks_counters
+ * @param [in]	fsm			FSM information structure.
+ * @param [in]	block_offset		Physical number of first block of
+ *					block chunk.
+ * @param [in]	length_in_blocks	Blocks count.
+ * @return	void
+ */
+static void fsm_dec_erase_blocks_counters(struct vdfs4_fsm_info *fsm,
+				__u64 block_offset, __u32 length_in_blocks)
+{
+	struct vdfs4_sb_info *sbi = fsm->sbi;
+	__u32 i;
+	__u64 erase_block_num;
+
+	for (i = 0; i < length_in_blocks; i++) {
+		erase_block_num = (block_offset + i)
+			>> sbi->log_erase_block_size_in_blocks;
+
+		sbi->erase_blocks_counters[erase_block_num]--;
+
+		if (sbi->erase_blocks_counters[erase_block_num] == 0) {
+			sbi->erase_blocks_counters[erase_block_num] =
+				VDFS4_DELAYED_DISCARD_MAGIC;
+			continue;
+		}
+
+		if (sbi->erase_blocks_counters[erase_block_num] >
+		    sbi->erase_block_size_in_blocks) {
+			VDFS4_ERR("Invalid erase_blocks_counters(%s: %u(max:%u))\n",
+				  get_sid_from_sbi(sbi),
+				  sbi->erase_blocks_counters[erase_block_num],
+				  sbi->erase_block_size_in_blocks);
+			VDFS4_BUG(sbi);
+		}
+	}
 }
 
 /*
@@ -517,18 +548,14 @@ static void fsm_commit_free_space(struct vdfs4_fsm_info *fsm)
 
 		fsm->sbi->free_blocks_count += node->length;
 
-		fsm_discard_free_space(fsm, node);
-
 		while (*p) {
 			cur = container_of(*p, struct fsm_node, node);
 			if (fsm_intersects(cur, node->start, node->length)) {
-				vdfs4_fatal_error(fsm->sbi,
-						"freeing already free "
+				vdfs4_fatal_error(fsm->sbi, VDFS4_DEBUG_ERR_BITMAP_FREE,
+						0, "freeing already free "
 						"space: %lld +%d, %lld +%d",
 						node->start, node->length,
 						cur->start, cur->length);
-				vdfs4_record_err_dump_disk(fsm->sbi, VDFS4_DEBUG_ERR_BITMAP_FREE,
-						0, 0, "freeing already free", NULL, 0);
 
 				fsm->sbi->free_blocks_count -= node->length;
 				fsm->untracked_blocks += node->length;
@@ -593,12 +620,66 @@ next:;
 	fsm_verify_state(fsm);
 }
 
+/**
+ * @brief				This function sends discard command for
+ *					erase block chunk which doesn't have
+ *					allocated blocks.
+ * @return	void
+ */
+static void fsm_delayed_discard(struct vdfs4_sb_info *sbi)
+{
+	int err, i;
+	sector_t sector, nr_sects;
+	sector_t sum_sects = 0;
+	sector_t sects_per_erase_block =
+		(sector_t)sbi->erase_block_size_in_blocks <<
+		sbi->log_sectors_per_block;
+	sector_t last_sector = sbi->volume_blocks_count <<
+		sbi->log_sectors_per_block;
+
+	for (i = 0; i < sbi->nr_erase_blocks_counters; i++) {
+		if (sbi->erase_blocks_counters[i] !=
+		    VDFS4_DELAYED_DISCARD_MAGIC)
+			continue;
+
+		sector = i * sects_per_erase_block;
+		nr_sects = min_t(sector_t, sects_per_erase_block,
+				 last_sector - sector);
+		sum_sects += nr_sects;
+
+		err = blkdev_issue_discard(sbi->sb->s_bdev, sector, nr_sects,
+					   GFP_NOFS);
+
+		VDFS4_INFO("discard %10s : %2d %4d %8llu %4llu\n",
+			   get_sid_from_sbi(sbi), err, i,
+			   (unsigned long long)sector,
+			   (unsigned long long)nr_sects);
+
+		if (err && err != -EOPNOTSUPP) {
+			VDFS4_ERR("discard %10s : %2d %4d %8llu %4llu\n",
+				  get_sid_from_sbi(sbi), err, i,
+				  (unsigned long long)sector,
+				  (unsigned long long)nr_sects);
+			VDFS4_BUG(sbi);
+		}
+
+		/* clear magic */
+		sbi->erase_blocks_counters[i] = 0;
+	}
+
+	if (sum_sects)
+		VDFS4_NOTICE("discard summary (%10s) : %llu MiB", sbi->sb->s_id,
+			     (unsigned long long)sum_sects
+			     >> (20 - SECTOR_SIZE_SHIFT));
+}
+
 void vdfs4_commit_free_space(struct vdfs4_sb_info *sbi)
 {
 	struct vdfs4_fsm_info *fsm = sbi->fsm_info;
 
 	mutex_lock(&fsm->lock);
 	fsm_commit_free_space(fsm);
+	fsm_delayed_discard(sbi);
 	mutex_unlock(&fsm->lock);
 }
 
@@ -669,7 +750,8 @@ static void fsm_allocate_from_node(struct vdfs4_fsm_info *fsm,
 			tail = fsm_alloc_node(fsm);
 
 		if (!tail) {
-			fsm->untracked_blocks += max_length - length;
+			fsm->untracked_blocks +=
+				(long long)max_length - (long long)length;
 		} else {
 			tail->start = start + length;
 			tail->length = max_length - length;
@@ -861,13 +943,9 @@ __u64 vdfs4_fsm_get_free_block(struct vdfs4_sb_info *sbi,
 			destroy_layout(sbi);
 			VDFS4_BUG_ON(1, sbi);
 		}
-		for (index = 0; index < *length_in_blocks; index++) {
-			int erase_block_num = (int)((block_offset + index) >>
-				sbi->log_erase_block_size_in_blocks);
-			sbi->erase_blocks_counters[erase_block_num]++;
-			VDFS4_BUG_ON(sbi->erase_blocks_counters[erase_block_num] >
-				sbi->erase_block_size_in_blocks, sbi);
-		}
+
+		fsm_inc_erase_blocks_counters(fsm,
+				block_offset, *length_in_blocks);
 	}
 exit:
 	mutex_unlock(&fsm->lock);
@@ -892,11 +970,9 @@ exit:
 static int fsm_free_block_chunk(struct vdfs4_fsm_info *fsm,
 	__u64 block_offset, __u32 length_in_blocks, int fsm_flags)
 {
-	int err = 0;
-	/* unsigned int i; *//* unused */
+	int bit_clear_error = 0;
 	__u64 start_page = block_offset;
 	__u64 end_page	= block_offset + length_in_blocks, page_index;
-	/* __u64 total_size = fsm->sbi->volume_blocks_count * fsm->sbi->block_size; *//* unused */
 	/* calculate start block */
 	do_div(start_page, VDFS4_BIT_BLKSIZE(fsm->sbi->block_size,
 			FSM_BMP_MAGIC_LEN));
@@ -917,28 +993,25 @@ static int fsm_free_block_chunk(struct vdfs4_fsm_info *fsm,
 	if (block_offset + length_in_blocks > (fsm->sbi->volume_blocks_count)) {
 		if (!is_sbi_flag_set(fsm->sbi, IS_MOUNT_FINISHED)) {
 			mutex_unlock(&fsm->lock);
-			return err;
+			return 0;
 		}
 		VDFS4_ERR("[boundary check] offset:%lld, length:%u, count:%llu\n",
 				block_offset, length_in_blocks,
 				fsm->sbi->volume_blocks_count);
 		VDFS4_BUG(fsm->sbi);
 	}
-	/* clear bits */
-	err = (int)vdfs4_clear_bits(fsm->data, (int)
+	/*
+	 * Workaround for DF190617-01744 : Try to clear fsm bits.
+	 * And then let them pass through even if there is some error while doing clear.
+	 */
+	bit_clear_error = vdfs4_clear_bits(fsm->data, (int)
 			(fsm->page_count * PAGE_SIZE),
 			(unsigned int)block_offset,
 			length_in_blocks, FSM_BMP_MAGIC_LEN,
 			fsm->sbi->block_size);
-	if (err) {
-		if (!is_sbi_flag_set(fsm->sbi, IS_MOUNT_FINISHED)) {
-			mutex_unlock(&fsm->lock);
-			return err;
-		}
 
-		destroy_layout(fsm->sbi);
-		VDFS4_BUG(fsm->sbi);
-	}
+	if (bit_clear_error)
+		goto skip_handling;
 
 	/* return failed delayed-allocation back to reserve */
 	if (fsm_flags & VDFS4_FSM_FREE_RESERVE)
@@ -952,6 +1025,10 @@ static int fsm_free_block_chunk(struct vdfs4_fsm_info *fsm,
 	else
 		fsm_add_free_space(fsm, block_offset, length_in_blocks);
 
+	/* decrease erase_blocks_counters */
+	fsm_dec_erase_blocks_counters(fsm, block_offset, length_in_blocks);
+
+skip_handling:
 	mutex_unlock(&fsm->lock);
 	for (page_index = start_page; page_index <= end_page; page_index++)
 		vdfs4_add_chunk_bitmap(fsm->sbi, fsm->pages[page_index], 1);
@@ -1012,14 +1089,11 @@ static void fsm_build_tree(struct vdfs4_fsm_info *fsm)
 {
 	struct vdfs4_sb_info *sbi = fsm->sbi;
 	__u64 bits_count = sbi->volume_blocks_count;
-	__u64 block_start = 0, free_start = 0, data_start = 0, bit;
+	__u64 block_start = 0, free_start = 0, data_start = 0;
 	void *block = (char *)fsm->data + FSM_BMP_MAGIC_LEN;
-	unsigned int block_size = 8 * (sbi->block_size -
+	unsigned long block_size = 8 * (sbi->block_size -
 			(FSM_BMP_MAGIC_LEN + CRC32_SIZE));
 	struct fsm_node *last = NULL;
-
-	memset(sbi->erase_blocks_counters, 0,
-			sizeof(u32) * sbi->nr_erase_blocks_counters);
 
 	while (block_start < bits_count) {
 
@@ -1029,18 +1103,6 @@ static void fsm_build_tree(struct vdfs4_fsm_info *fsm)
 		free_start = block_start + find_next_zero_bit(block,
 				block_size,
 				(data_start - block_start));
-
-		/* count erase blocks */
-		for (bit = data_start; bit < free_start;) {
-			__u64 leb = bit >> sbi->log_erase_block_size_in_blocks;
-			__u64 len = min(free_start, (leb + 1) <<
-				sbi->log_erase_block_size_in_blocks) - bit;
-
-			sbi->erase_blocks_counters[leb] += (u32)len;
-			VDFS4_BUG_ON(sbi->erase_blocks_counters[leb] >
-					sbi->erase_block_size_in_blocks, sbi);
-			bit += len;
-		}
 
 		data_start = block_start + find_next_bit(block, block_size,
 					(free_start - block_start));
@@ -1058,6 +1120,48 @@ static void fsm_build_tree(struct vdfs4_fsm_info *fsm)
 
 	if (last)
 		fsm_hash(fsm, last);
+}
+
+/**
+ * @brief			Initialize erase_blocks_counters from
+ *				on-disk bitmap.
+ * @param [in,out]	fsm	Free space manager information structure.
+ * @return			Returns error code.
+ */
+static void fsm_init_erase_blocks_counters(struct vdfs4_fsm_info *fsm)
+{
+	struct vdfs4_sb_info *sbi = fsm->sbi;
+	__u64 bits_count = sbi->volume_blocks_count;
+	__u64 block_start = 0, free_start = 0, data_start = 0;
+	void *block = (char *)fsm->data + FSM_BMP_MAGIC_LEN;
+	unsigned long block_size = 8 * (sbi->block_size -
+			(FSM_BMP_MAGIC_LEN + CRC32_SIZE));
+
+	memset(sbi->erase_blocks_counters, 0,
+			sizeof(u32) * sbi->nr_erase_blocks_counters);
+
+	while (block_start < bits_count) {
+
+		/* cut size of last bitmap block */
+		block_size = min_t(__u64, block_size, bits_count - block_start);
+
+		free_start = block_start + find_next_zero_bit(block,
+				block_size,
+				(data_start - block_start));
+
+		/* count erase blocks */
+		fsm_inc_erase_blocks_counters(fsm, data_start,
+					      free_start - data_start);
+
+		data_start = block_start + find_next_bit(block, block_size,
+					(free_start - block_start));
+
+		/* switch to next bitmap block */
+		if (data_start == block_start + block_size) {
+			block_start += block_size;
+			block = (char *)block + sbi->block_size;
+		}
+	}
 }
 
 /*
@@ -1146,7 +1250,7 @@ int vdfs4_fsm_build_management(struct super_block *sb)
 	u64 total_size = sbi->volume_blocks_count * sbi->block_size;
 
 	if (sbi->log_erase_block_size == 0) {
-		VDFS4_ERR("wrong erase block size");
+		VDFS4_ERR("(%s) wrong erase block size", sb->s_id);
 		return -EINVAL;
 	}
 
@@ -1198,7 +1302,7 @@ int vdfs4_fsm_build_management(struct super_block *sb)
 					VM_MAP, PAGE_KERNEL);
 
 	if (!fsm->data) {
-		VDFS4_ERR("can't map pages\n");
+		VDFS4_WARNING("(%s) can't map pages\n", sb->s_id);
 		err = -ENOMEM;
 		goto fail;
 	}
@@ -1206,6 +1310,7 @@ int vdfs4_fsm_build_management(struct super_block *sb)
 	fsm_init_tree(fsm);
 	fsm_init_next_tree(fsm);
 	fsm_build_tree(fsm);
+	fsm_init_erase_blocks_counters(fsm);
 	fsm_verify_state(fsm);
 
 	return 0;

@@ -31,17 +31,20 @@
 #include <linux/spinlock.h>
 #include <linux/wait.h>
 #include <linux/pagemap.h>
+#include <linux/pagevec.h>
+#include <linux/blkdev.h>
+#include <linux/part_stat.h>
+#include <linux/mnt_idmapping.h>
 #include <linux/completion.h>
 #include <linux/version.h>
-#if (LINUX_VERSION_CODE >= KERNEL_VERSION(5,0,0))
-#include <uapi/linux/mount.h>
-#endif
 #include <linux/list.h>
 #include <linux/crypto.h>
 #include <linux/xattr.h>
 #include <linux/kobject.h>
 #include <linux/sysfs.h>
 #include <linux/kfifo.h>
+#include <linux/delay.h>
+#include <uapi/linux/mount.h>
 
 #include "vdfs4_layout.h"
 #include "btree.h"
@@ -109,8 +112,13 @@ enum compr_type {
 	VDFS4_COMPR_XZ,
 	VDFS4_COMPR_LZMA,
 	VDFS4_COMPR_GZIP,
+	VDFS4_COMPR_ZSTD,
 	VDFS4_COMPR_NR,
 };
+
+/* decompression function type */
+typedef int (*decomp_fn_t)(void *src, void *dst, size_t offset,
+			   size_t len_bytes, size_t chunk_size);
 
 enum hash_type {
 	VDFS4_HASH_UNDEF = 0,
@@ -126,6 +134,9 @@ enum vdfs4_read_type {
 	VDFS4_FBASED_READ_M,
 	VDFS4_FBASED_READ_C, /* file based compressed contenes read */
 	VDFS4_FBASED_READ_UNC, /* file based un-compresed contents read */
+#ifdef CONFIG_VDFS4_SQUEEZE
+	VDFS4_FBASED_READ_PROFILED, /* file based profoiled chunk read */
+#endif
 	VDFS4_READ_NR,
 };
 
@@ -160,7 +171,7 @@ enum vdfs4_read_type {
 extern unsigned int file_prealloc;
 extern unsigned int cattree_prealloc;
 
-#define VDFS4_LINK_MAX 32
+#define VDFS4_LINK_MAX 65000
 
 #define VDFS4_INVALID_BLOCK (~((sector_t) 0xffff))
 /* the block size if fixed in vdfs4 file system = 4K */
@@ -187,6 +198,8 @@ extern unsigned int cattree_prealloc;
 #define VDFS4_READ_ONLY_AUTH	16
 /* UNUSED:						17 */
 #define VDFS4_PROFILED_FILE		18
+#define VDFS4_INLINE_DATA_FILE  19
+#define VDFS4_COMP_INLINE_DATA_FILE	20
 
 /* Macros for calculating catalog tree expand step size.
  * x - total blocks count on volume
@@ -201,6 +214,10 @@ extern unsigned int cattree_prealloc;
  * Set -1 if you want to disable */
 #define VDFS4_META_REREAD	2
 #define VDFS4_META_REREAD_BNODE 2
+
+/* Virtual Memory Api retry configurations */
+#define VDFS4_VMEM_RETRY_CNT		2
+#define VDFS4_VMEM_RETRY_INTERVAL	10 /* ms */
 
 /**
  * @brief		Compare two 64 bit values
@@ -220,44 +237,168 @@ static inline int cmp_2_le64(__le64 a, __le64 b)
 #define VDFS4_FL_INHERITED	0
 /* force read-only ioctl command */
 #define VDFS4_IOC_FORCE_RO		_IOR('A', 1, long)
-/* ioctl command code for open_count fetch */
-#define	VDFS4_IOC_GET_OPEN_COUNT		_IOR('C', 1, long)
-#define	VDFS4_IOC32_GET_OPEN_COUNT	_IOR('C', 1, int)
 /* File based compression commands */
 #define VDFS4_IOC_SET_DECODE_STATUS	_IOW('I', 1, int)
 #define VDFS4_IOC_GET_DECODE_STATUS	_IOR('I', 1, int)
-#define VDFS4_IOC_GET_COMPR_TYPE		_IOR('J', 1, int)
-#define VDFS4_IOC_IS_AUTHENTICATED	_IOR('K', 1, int)
 #define VDFS4_IOC_GET_FILE_INFORMATION	\
-			_IOR('M', 1, struct vdfs4_ioc_file_info *)
+			_IOR('M', 1, struct vdfs4_ioc_file_info)
 
-#define vdfs4_vmalloc(...) ({				\
-	unsigned noio_flags = memalloc_noio_save();	\
-	void *ret = vmalloc(__VA_ARGS__);		\
-	memalloc_noio_restore(noio_flags);		\
-	ret;						\
+#define vdfs4_vmalloc(...) ({					\
+	unsigned noio_flags = memalloc_noio_save();		\
+	void *ret = vmalloc(__VA_ARGS__);			\
+	int retry = VDFS4_VMEM_RETRY_CNT;			\
+	while (unlikely(!ret) && retry--) {			\
+		VDFS4_WARNING("(NOMEM)(%s():%d, %d):vmalloc\n",	\
+			      __func__, __LINE__, retry);	\
+		msleep(VDFS4_VMEM_RETRY_INTERVAL);		\
+		ret = vmalloc(__VA_ARGS__);			\
+	}							\
+	memalloc_noio_restore(noio_flags);			\
+	ret;							\
 })
 
-#define vdfs4_vzalloc(...) ({				\
-	unsigned noio_flags = memalloc_noio_save();	\
-	void *ret = vzalloc(__VA_ARGS__);		\
-	memalloc_noio_restore(noio_flags);		\
-	ret;						\
+#if defined(CONFIG_ARM64) && defined(CONFIG_NO_SWIOTLB_BUFFER)
+#define vdfs4_vmalloc_for_dma(...) ({				\
+	unsigned noio_flags = memalloc_noio_save();		\
+	void *ret = vmalloc_32(__VA_ARGS__);			\
+	int retry = VDFS4_VMEM_RETRY_CNT;			\
+	while (unlikely(!ret) && retry--) {			\
+		VDFS4_WARNING("(NOMEM)(%s():%d, %d):vmalloc_32\n",\
+			      __func__, __LINE__, retry);	\
+		msleep(VDFS4_VMEM_RETRY_INTERVAL);		\
+		ret = vmalloc_32(__VA_ARGS__);			\
+	}							\
+	memalloc_noio_restore(noio_flags);			\
+	ret;							\
+})
+#else
+#define vdfs4_vmalloc_for_dma(...) vdfs4_vmalloc(__VA_ARGS__)
+#endif
+
+#define vdfs4_vmap(...) ({					\
+	unsigned noio_flags = memalloc_noio_save();		\
+	void *ret = vmap(__VA_ARGS__);				\
+	int retry = VDFS4_VMEM_RETRY_CNT;			\
+	while (unlikely(!ret) && retry--) {			\
+		VDFS4_WARNING("(NOMEM)(%s():%d, %d):vmap\n",	\
+			      __func__, __LINE__, retry);	\
+		msleep(VDFS4_VMEM_RETRY_INTERVAL);		\
+		ret = vmap(__VA_ARGS__);			\
+	}							\
+	memalloc_noio_restore(noio_flags);			\
+	ret;							\
 })
 
-#define vdfs4_vmap(...) ({				\
-	unsigned noio_flags = memalloc_noio_save();	\
-	void *ret = vmap(__VA_ARGS__);			\
-	memalloc_noio_restore(noio_flags);		\
-	ret;						\
+/*
+ * vm_map_ram() dropped its pgprot_t argument (it always maps PAGE_KERNEL
+ * now), so callers that used to pass a protection - e.g. PAGE_KERNEL_RO
+ * for read-only bnodes - just lose that extra debug-only write guard.
+ */
+#define vdfs4_vm_map_ram(pages, count, node, ...) ({		\
+	unsigned noio_flags = memalloc_noio_save();		\
+	void *ret = vm_map_ram(pages, count, node);		\
+	int retry = VDFS4_VMEM_RETRY_CNT;			\
+	while (unlikely(!ret) && retry--) {			\
+		VDFS4_WARNING("(NOMEM)(%s():%d, %d):vm_map\n",	\
+			      __func__, __LINE__, retry);	\
+		msleep(VDFS4_VMEM_RETRY_INTERVAL);		\
+		ret = vm_map_ram(pages, count, node);		\
+	}							\
+	memalloc_noio_restore(noio_flags);			\
+	ret;							\
 })
 
-#define vdfs4_vm_map_ram(...) ({				\
-	unsigned noio_flags = memalloc_noio_save();	\
-	void *ret = vm_map_ram(__VA_ARGS__);		\
-	memalloc_noio_restore(noio_flags);		\
-	ret;						\
-})
+/*
+ * --- Kernel compatibility shims (5.4 -> modern folio-based page cache) ---
+ *
+ * vdfs4 only ever deals with order-0 pages (it allocates/looks up pages
+ * one at a time and never asks for huge folios), so for all of these we
+ * can reintroduce the old page-based helper as a thin wrapper around the
+ * current folio API instead of folio-ifying every call site.
+ */
+
+/*
+ * struct pagevec / pagevec_*() were replaced kernel-wide by
+ * struct folio_batch. Reintroduce the old page-array pagevec API
+ * since the metadata writeback path here only ever juggles raw
+ * struct page pointers.
+ */
+struct pagevec {
+	unsigned long nr;
+	struct page *pages[PAGEVEC_SIZE];
+};
+
+static inline void pagevec_init(struct pagevec *pvec)
+{
+	pvec->nr = 0;
+}
+
+static inline unsigned int pagevec_count(struct pagevec *pvec)
+{
+	return pvec->nr;
+}
+
+static inline void pagevec_release(struct pagevec *pvec)
+{
+	if (pvec->nr)
+		release_pages(pvec->pages, pvec->nr);
+	pvec->nr = 0;
+}
+
+/*
+ * find_get_pages_range_tag() was replaced by the folio_batch-based
+ * filemap_get_folios_tag(); adapt it back onto a flat struct page **
+ * output array bounded by max_pages, the same contract the old API had.
+ */
+static inline unsigned vdfs4_find_get_pages_range_tag(
+		struct address_space *mapping, pgoff_t *index, pgoff_t end,
+		xa_mark_t tag, unsigned int max_pages, struct page **pages)
+{
+	struct folio_batch fbatch;
+	unsigned int ret = 0;
+
+	folio_batch_init(&fbatch);
+	while (ret < max_pages) {
+		unsigned int i, nr;
+		pgoff_t rewind = 0;
+		bool need_rewind = false;
+
+		nr = filemap_get_folios_tag(mapping, index, end, tag, &fbatch);
+		if (!nr)
+			break;
+
+		for (i = 0; i < nr; i++) {
+			struct folio *folio = fbatch.folios[i];
+
+			if (need_rewind) {
+				folio_put(folio);
+				continue;
+			}
+			if (ret == max_pages) {
+				rewind = folio->index;
+				need_rewind = true;
+				folio_put(folio);
+				continue;
+			}
+			pages[ret++] = &folio->page;
+		}
+		/* refs for entries we kept were handed off to pages[];
+		 * the rest were already put back above.
+		 */
+		fbatch.nr = 0;
+		if (need_rewind) {
+			*index = rewind;
+			break;
+		}
+	}
+	return ret;
+}
+
+/*
+ * Delayed Discard Magic means means the erase block chunk needs to send
+ * discard command.
+ */
+#define VDFS4_DELAYED_DISCARD_MAGIC (0xDEEDDCAD)
 
 struct packtrees_list {
 	/* pack tree multi-access protection */
@@ -408,22 +549,14 @@ struct vdfs4_sb_info {
 /* For write statistics. Suppose sector size is 512 bytes,
  * and the return value is in kbytes. s is of struct vdfs_sb_info.
  */
-#if (LINUX_VERSION_CODE < KERNEL_VERSION(5,11,0))
 #define BD_PART_WRITTEN(s)					\
-(((u64)part_stat_read(s->sb->s_bdev->bd_part, sectors[1]) -	\
+(((u64)part_stat_read(s->sb->s_bdev, sectors[1]) -		\
 	s->sectors_written_start) >> 1)
-#else
-#define BD_PART_WRITTEN(s)					\
-(((u64)part_stat_read(s->sb->s_bdev, sectors[1]) -	\
-	s->sectors_written_start) >> 1)
-#endif
 
 #ifdef CONFIG_VDFS4_SQUEEZE_PROFILING
 struct vdfs4_prof_data {
-	struct vdfs4_timespec stamp;
 	__u32 ino;
 	__u32 block;
-	__u32 count;
 };
 #endif
 
@@ -436,7 +569,7 @@ struct vdfs4_extent_info {
 	sector_t iblock;
 	/** block count in the extent*/
 	u32 block_count;
-};
+} __packed;
 
 struct vdfs4_runtime_extent_info {
 	/** logical start block of the extent  */
@@ -466,6 +599,15 @@ struct vdfs4_fork_info {
 	struct vdfs4_extent_info extents[VDFS4_EXTENTS_COUNT_IN_FORK];
 	/** Used extents */
 	unsigned int used_extents;
+};
+
+/*
+ * @brief	compressed inline data information
+ */
+struct vdfs4_comp_inline_data_info {
+	decomp_fn_t decomp_fn;
+	unsigned int comp_size;
+	char data[VDFS4_COMP_INLINE_DATA_MAX_SIZE];
 };
 
 /*
@@ -532,7 +674,7 @@ struct vdfs4_comp_extent_info {
 	int blocks_n;
 	__u16 flags;
 #ifdef CONFIG_VDFS4_SQUEEZE
-	__u16 profiled_prio;
+	__u16 block_index;
 #endif
 };
 
@@ -554,33 +696,27 @@ struct vdfs4_file_based_info {
 	/* compressed extents count */
 	__u32 comp_extents_n;
 	/* force readpage path (SW/HW) for this file */
-	int force_path;
+	u8 force_path;
 	/* compression type */
-	enum compr_type compr_type;
+	enum compr_type compr_type:8;
 	/* hash type */
-	enum hash_type hash_type;
+	enum hash_type hash_type:8;
 	/* signature type */
-	enum sign_type sign_type;
+	enum sign_type sign_type:8;
 	/* hash length */
 	size_t hash_len;
 	/* decompression function */
-	int (*decomp_fn)(void *src, void *dst, size_t offset, size_t len_bytes,
-			size_t chunk_size);
+	decomp_fn_t decomp_fn;
 	/* authentication function */
 	int (*hash_fn)(unsigned char *buffer, size_t length, char *hash);
 	/* hardware decompression / authentication function */
 	int (*hw_fn)(struct inode *inode, struct page *page);
-	/* debug auth */
-	int informed_about_fail_read;
-};
-
 #ifdef CONFIG_VDFS4_SQUEEZE
-struct vdfs4_squeeze_chunk_info {
-	__u16 order;
-	struct list_head list;
-};
+	int *cext_rmap;
+	int *cext_map;
+	int *cext_etc;
 #endif
-
+};
 
 /** @brief	Maintains private inode info.
  */
@@ -589,8 +725,18 @@ struct vdfs4_inode_info {
 	struct inode	vfs_inode;
 	/* record type */
 	__u8 record_type;
-	/** The inode fork information */
-	struct vdfs4_fork_info fork;
+	/** difference between file_open() and file_release() calls */
+	atomic_t open_count;
+	/** Inode flags */
+	unsigned long flags;
+	union {
+		/** The inode fork information */
+		struct vdfs4_fork_info fork;
+		/** The inode inline data */
+		char inline_data[VDFS4_INLINE_DATA_MAX_SIZE];
+		/** The inode compressed inline data */
+		struct vdfs4_comp_inline_data_info comp_inline_data_info;
+	};
 	/* file-based decompression info */
 	struct vdfs4_file_based_info *fbc;
 	/* runtime fork */
@@ -603,26 +749,20 @@ struct vdfs4_inode_info {
 	char *name;
 	/** Parent ID */
 	__u64 parent_id;
-	/** Inode flags */
-	unsigned long int flags;
 
 	/* for vdfs4_sb_info->orphan_inodes */
 	struct list_head orphan_list;
 	__u64 next_orphan_id;
 
-	/** difference between file_open() and file_release() calls */
-	atomic_t open_count;
-#ifdef CONFIG_VDFS4_DEBUG_AUTHENTICATION
+#ifdef CONFIG_VDFS4_DEBUG_AUTHENTICAION
 	int informed_about_fail_read;
-#endif
-#ifdef CONFIG_VDFS4_SQUEEZE
-	struct list_head to_read_list;
-	spinlock_t to_read_lock;
-	struct vdfs4_squeeze_chunk_info *sci;
 #endif
 #ifdef CONFIG_VDFS4_TRACE
 	/* size of data that doesn't be written to disk */
 	unsigned int write_size;
+#endif
+#if defined(CONFIG_VDFS4_DEBUG) || defined(CONFIG_VDFS4_PERF)
+	u64 destroyed_ns;
 #endif
 };
 
@@ -641,6 +781,8 @@ struct vdfs4_snapshot_info {
 	/* moved iblocks bitmap */
 	unsigned long *moved_iblock;
 
+	/* block count only for cow */
+	unsigned long cow_blocks;
 	/* sizeof snapshot_bitmap & next_snapshot_bitmap in bits */
 	unsigned long bitmap_size_in_bits;
 	/* last allocation place for btree */
@@ -717,6 +859,15 @@ static inline struct vdfs4_sb_info *VDFS4_SB(struct super_block *sb)
 	return sb->s_fs_info;
 }
 
+static inline char *get_sid_from_sbi(struct vdfs4_sb_info *sbi)
+{
+	return sbi->sb->s_id;
+}
+
+static inline char *get_sid_from_inode(struct inode *inode)
+{
+	return inode->i_sb->s_id;
+}
 
 static inline int vdfs4_produce_err(struct vdfs4_sb_info *sbi)
 {
@@ -745,44 +896,10 @@ int vdfs4_log_error(struct vdfs4_sb_info *sbi, unsigned int,
  */
 #define VDFS4_LOG_ERROR(sbi, err) vdfs4_log_error(sbi, __LINE__, __func__, err)
 
-void __printf(2, 3)
-vdfs4_fatal_error(struct vdfs4_sb_info *sbi, const char *fmt, ...);
+void __printf(4, 5)
+vdfs4_fatal_error(struct vdfs4_sb_info *sbi, unsigned int err_type,
+			unsigned long i_ino, const char *fmt, ...);
 void destroy_layout(struct vdfs4_sb_info *sbi);
-
-/**
- * @brief		Validate fork.
- * @param [in] fork	Pointer to the fork for validation
- * @return		Returns 1 if fork is valid, 0 in case of wrong fork
- * */
-static inline int is_fork_valid(const struct vdfs4_fork *fork,
-		struct vdfs4_sb_info *sbi)
-{
-	int ext;
-
-	if (!fork)
-		goto ERR;
-
-	if (fork->total_blocks_count > sbi->volume_blocks_count) {
-		VDFS4_ERR("total blks is invalid(%llu)\n",
-			  fork->total_blocks_count);
-		goto ERR;
-	}
-	for (ext = 0; ext < VDFS4_EXTENTS_COUNT_IN_FORK; ext++) {
-		if ((fork->extents[ext].extent.begin +
-				fork->extents[ext].extent.length) >
-				sbi->volume_blocks_count) {
-			VDFS4_ERR("begin&length is invalid(%llu, %llu)\n",
-				  fork->extents[ext].extent.begin,
-				  fork->extents[ext].extent.length);
-			goto ERR;
-		}
-	}
-	return 1;
-ERR:
-	VDFS4_ERR("%s(%llu) fork is invalid\n",
-		  sbi->sb->s_id, sbi->volume_blocks_count);
-	return 0;
-}
 
 /**
  * @brief		Set flag in superblock.
@@ -832,7 +949,7 @@ static inline int set_vdfs4_inode_flag(struct inode *inode, int flag)
 
 static inline struct inode *INODE(struct kiocb *iocb)
 {
-	return iocb->ki_filp->f_path.dentry->d_inode;
+	return file_inode(iocb->ki_filp);
 }
 
 /**
@@ -861,34 +978,36 @@ static inline int clear_vdfs4_inode_flag(struct inode *inode, int flag)
 	return test_and_clear_bit(flag, &inode_info->flags);
 }
 
-
 /**
- * @brief		Copy layout fork into run time fork.
- * @param [out]	rfork	Run time fork
- * @param [in]	lfork	Layout fork
- * @return	void
+ * @brief		Get current time for inode.
+ * @param [in]	inode	The inode for which current time will be returned
+ * @return		Time value for current inode
  */
-static inline void vdfs4_lfork_to_rfork(struct vdfs4_fork *lfork,
-		struct vdfs4_fork_info *rfork)
+static inline struct timespec64 vdfs4_current_time(struct inode *inode)
 {
-	unsigned i;
-	/* Caller must check fork, call is_fork_valid(struct vdfs4_fork *) */
-	/* First blanked extent means - no any more valid extents */
+	return (inode->i_sb->s_time_gran < NSEC_PER_SEC) ? current_time(inode)
+		: (struct timespec64){ktime_get_seconds(), 0};
+}
 
-	rfork->used_extents = 0;
-	for (i = 0; i < VDFS4_EXTENTS_COUNT_IN_FORK; ++i) {
-		struct vdfs4_iextent *lextent;
+/*
+ * Pre-6.6 kernels exposed inode->i_ctime/i_mtime/i_atime as plain
+ * struct timespec64 fields; modern kernels only allow access through
+ * inode_get/set_*_to_ts(). These collapse the common "bump ctime and
+ * mtime/atime together" call sites onto the new accessor API.
+ */
+static inline void vdfs4_update_ctime_mtime(struct inode *inode,
+		struct timespec64 ts)
+{
+	inode_set_ctime_to_ts(inode, ts);
+	inode_set_mtime_to_ts(inode, ts);
+}
 
-		lextent = &lfork->extents[i];
-
-		rfork->extents[i].first_block =
-				le64_to_cpu(lextent->extent.begin);
-		rfork->extents[i].block_count =
-				le32_to_cpu(lextent->extent.length);
-		rfork->extents[i].iblock = le64_to_cpu(lextent->iblock);
-		if (rfork->extents[i].first_block)
-			rfork->used_extents++;
-	}
+static inline void vdfs4_update_ctime_mtime_atime(struct inode *inode,
+		struct timespec64 ts)
+{
+	inode_set_ctime_to_ts(inode, ts);
+	inode_set_mtime_to_ts(inode, ts);
+	inode_set_atime_to_ts(inode, ts);
 }
 
 static inline int get_sign_length(enum sign_type type)
@@ -948,6 +1067,32 @@ static inline int vdfs4_test_and_clear_bit(int bit, void *addr)
 	return test_and_clear_bit(bit, addr);
 }
 
+static inline int vdfs4_is_inline_data_inode(struct inode *inode)
+{
+	return is_vdfs4_inode_flag_set(inode, VDFS4_INLINE_DATA_FILE);
+}
+
+static inline int vdfs4_is_comp_inline_data_inode(struct inode *inode)
+{
+	return is_vdfs4_inode_flag_set(inode, VDFS4_COMP_INLINE_DATA_FILE);
+}
+
+static inline int vdfs4_is_fast_symlink_inode(struct inode *inode)
+{
+	return inode->i_link ? 1 : 0;
+}
+
+static inline __u64 vdfs4_generate_version(struct vdfs4_sb_info *sbi)
+{
+	struct vdfs4_layout_sb *vdfs4_sb = sbi->raw_superblock;
+	__u64 version;
+
+	version = (__u64)le32_to_cpu(vdfs4_sb->exsb.mount_counter) << 32;
+	version |= sbi->snapshot_info->sync_count;
+
+	return version;
+}
+
 /* super.c */
 
 int vdfs4_sync_fs(struct super_block *sb, int wait);
@@ -970,7 +1115,7 @@ void vdfs4_remove_sb_from_wbt(struct super_block *sb);
 /* inode.c */
 int __vdfs4_write_inode(struct vdfs4_sb_info *sbi, struct inode *inode);
 int vdfs4_prepare_compressed_file_inode(struct vdfs4_inode_info *inode_i);
-int vdfs4_init_file_decompression(struct vdfs4_inode_info *inode_i, int debug);
+int vdfs4_init_file_decompression(struct vdfs4_inode_info *inode_i);
 int vdfs4_disable_file_decompression(struct vdfs4_inode_info *inode_i);
 
 /**
@@ -1029,7 +1174,7 @@ struct inode *vdfs4_iget(struct vdfs4_sb_info *sbi, ino_t ino);
  * @brief			Method to read inode.
  */
 struct inode *vdfs4_get_inode_from_record(struct vdfs4_cattree_record *record,
-		struct inode *parent);
+		struct inode *parent, __u64 *inode_no);
 struct inode *vdfs4_special_iget(struct super_block *sb, unsigned long ino);
 struct inode *vdfs4_get_root_inode(struct vdfs4_btree *tree);
 int vdfs4_get_iblock_extent(struct inode *inode, sector_t iblock,
@@ -1070,8 +1215,8 @@ struct vdfs4_bnode_bitmap *vdfs4_build_free_bnode_bitmap(void *data,
 		struct vdfs4_bnode *host_bnode);
 
 #ifdef CONFIG_VDFS4_META_SANITY_CHECK
-void vdfs4_bnode_sanity_check(struct vdfs4_bnode *bnode);
-void vdfs4_meta_sanity_check_bnode(void *bnode_data, struct vdfs4_btree *btree,
+bool vdfs4_bnode_sanity_check(struct vdfs4_bnode *bnode);
+bool vdfs4_meta_sanity_check_bnode(void *bnode_data, struct vdfs4_btree *btree,
 		pgoff_t index);
 #endif
 /**
@@ -1280,13 +1425,13 @@ int vdfs4_clear_bits(char *buff, int buff_size, unsigned int offset,
 int vdfs4_sync_metadata(struct vdfs4_sb_info *sbi);
 
 int vdfs4_table_IO(struct vdfs4_sb_info *sbi, void *buffer,
-		__u64 buffer_size, int rw, sector_t *iblock);
+		__u64 buffer_size, unsigned int bi_opf, sector_t *iblock);
 
 struct page *vdfs4_read_or_create_page(struct inode *inode, pgoff_t index,
 		enum vdfs4_read_type type);
-struct bio *vdfs4_mpage_bio_submit(int rw, struct bio *bio);
+struct bio *vdfs4_mpage_bio_submit(unsigned int bi_opf, struct bio *bio);
 
-int vdfs4_mpage_writepage(struct page *page,
+int vdfs4_mpage_writepage(struct folio *folio,
 		struct writeback_control *wbc, void *data);
 
 int vdfs4_get_table_sector(struct vdfs4_sb_info *sbi, sector_t iblock,
@@ -1295,8 +1440,17 @@ struct vdfs4_base_table_record *vdfs4_get_table(struct vdfs4_sb_info *sbi,
 		ino_t ino);
 unsigned int *vdfs4_get_meta_hashtable(struct vdfs4_sb_info *sbi,
 		ino_t ino);
+#ifdef CONFIG_VDFS4_SQUEEZE
+int vdfs4_read_chunk(struct page *page, struct page **chunk_pages,
+	struct vdfs4_comp_extent_info *cext, int pages_count);
+#else
 int vdfs4_read_chunk(struct page *page, struct page **chunk_pages,
 	struct vdfs4_comp_extent_info *cext);
+#endif
+int vdfs4_sw_decomp_vm_init(void);
+void vdfs4_sw_decomp_vm_destroy(void);
+void vdfs4_release_unpacked_page(struct page *page, bool is_scratch,
+		bool mark_uptodate);
 int vdfs4_auth_decompress_sw(struct inode *inode, struct page **chunk_pages,
 		pgoff_t index, struct vdfs4_comp_extent_info *cext,
 		struct page *page);
@@ -1321,25 +1475,30 @@ long vdfs4_compat_ioctl(struct file *filp, unsigned int cmd, unsigned long arg);
 long vdfs4_dir_ioctl(struct file *filp, unsigned int cmd, unsigned long arg);
 
 /* xattr.c */
-int vdfs4_setxattr(struct dentry *dentry, const char *name, const void *value,
-		size_t size, int flags);
-
-ssize_t vdfs4_getxattr(struct dentry *dentry, const char *name, void *buffer,
-		size_t size);
-int vdfs4_removexattr(struct dentry *dentry, const char *name);
-
 int vdfs4_xattrtree_cmpfn(struct vdfs4_generic_key *__key1,
 		struct vdfs4_generic_key *__key2);
 ssize_t vdfs4_listxattr(struct dentry *dentry, char *buffer, size_t size);
 int vdfs4_xattrtree_remove_all(struct vdfs4_btree *tree, u64 object_id);
 
 struct posix_acl *vdfs4_get_acl(struct inode *inode, int type);
-int vdfs4_set_acl(struct inode *inode, struct posix_acl *acl, int type);
-int vdfs4_init_acl(struct inode *inode, struct inode *dir);
+int vdfs4_set_acl(struct mnt_idmap *idmap, struct inode *inode,
+		struct posix_acl *acl, int type);
+int vdfs4_init_acl(struct mnt_idmap *idmap, struct inode *inode,
+		struct inode *dir);
+struct posix_acl *vdfs4_get_inode_acl(struct inode *inode, int type, bool rcu);
+struct posix_acl *vdfs4_i_op_get_acl(struct mnt_idmap *idmap,
+		struct dentry *dentry, int type);
+int vdfs4_i_op_set_acl(struct mnt_idmap *idmap, struct dentry *dentry,
+		struct posix_acl *acl, int type);
 int vdfs4_init_security_xattrs(struct inode *inode,
 		const struct xattr *xattr_array, void *fs_data);
+extern const struct xattr_handler *vdfs4_xattr_handlers[];
 
 /* decompress.c */
+enum compr_type vdfs4_get_comprtype_by_magic(const char *magic, int len);
+decomp_fn_t vdfs4_get_decomp_fn(enum compr_type);
+int vdfs4_unpack_chunk_zstd(void *src, void *dst, size_t offset,
+		size_t len_bytes, size_t chunk_size);
 int vdfs4_unpack_chunk_zlib(void *src, void *dst, size_t offset,
 		size_t len_bytes, size_t chunk_length);
 int vdfs4_unpack_chunk_gzip(void *src, void *dst, size_t offset,
@@ -1446,6 +1605,16 @@ int vdfs4_check_hash_chunk_no_calc(struct vdfs4_inode_info *inode_i,
 #define INODEI_NAME(inode_i) ((inode_i == NULL) ? "<null inodei>" :\
 		((inode_i->name == NULL) ? "<noname>" : inode_i->name))
 
+#define VDFS4_GET_FREE_BLOCKS_COUNT(sbi) ((sbi)->free_blocks_count + \
+		(((sbi)->fsm_info) ? (sbi)->fsm_info->next_free_blocks : 0))
+
+#define VDFS4_BITMAP_VERSION(data) ((((__le64) \
+	le32_to_cpu(((struct vdfs4_meta_block *)(data))->mount_count)) << 32) \
+	| (le32_to_cpu(((struct vdfs4_meta_block *)(data))->sync_count)))
+
+#define VDFS4_BTREE_VERSION(node) \
+	(*((__le64 *)(((struct vdfs4_gen_node_descr *)(node))->version)))
+
 /* VDFS4 mount options */
 enum vdfs4_mount_options {
 	VDFS4_MOUNT_TINY,
@@ -1496,16 +1665,22 @@ static inline void vdfs4_assert_btree_write(struct vdfs4_btree *btree)
 	}
 }
 
-static inline void vdfs4_assert_i_mutex(struct inode *inode)
+static inline void vdfs4_assert_inode_lock(struct inode *inode)
 {
-	WARN_ON(!inode_is_locked(inode));
+	lockdep_assert_held_write(&inode->i_rwsem);
+}
+
+static inline void vdfs4_assert_inode_lock_shared(struct inode *inode)
+{
+	lockdep_assert_held_read(&inode->i_rwsem);
 }
 
 #else /* CONFIG_VDFS4_DEBUG */
 static inline void vdfs4_assert_transaction(struct vdfs4_sb_info *sbi) { }
 static inline void vdfs4_assert_btree_lock(struct vdfs4_btree *btree) { }
 static inline void vdfs4_assert_btree_write(struct vdfs4_btree *btree) { }
-static inline void vdfs4_assert_i_mutex(struct inode *inode) { }
+static inline void vdfs4_assert_inode_lock(struct inode *inode) { }
+static inline void vdfs4_assert_inode_lock_shared(struct inode *inode) { }
 #endif /* CONFIG_VDFS4_DEBUG */
 
 #endif /* _VDFS4_VDFS4_H_ */

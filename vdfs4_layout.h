@@ -43,7 +43,7 @@
 #define SECTOR_SIZE		512
 #endif
 #define SECTOR_SIZE_SHIFT	9
-#define SECTOR_PER_PAGE		(PAGE_SIZE / SECTOR_SIZE)
+#define SECTOR_PER_PAGE		((unsigned int)PAGE_SIZE / SECTOR_SIZE)
 
 /* Volume Information Structure */
 /* +--------------+-----------------------+-----------------------+ */
@@ -121,6 +121,7 @@
 #define VDFS4_COMPR_ZIP_FILE_DESCR_MAGIC	"Zip"
 #define VDFS4_COMPR_GZIP_FILE_DESCR_MAGIC	"Gzp"
 #define VDFS4_COMPR_LZO_FILE_DESCR_MAGIC	"Lzo"
+#define VDFS4_COMPR_ZSTD_FILE_DESCR_MAGIC	"Zst"
 #define VDFS4_COMPR_DESCR_START			'C'
 #define VDFS4_MD5_AUTH				'I'
 #define VDFS4_SHA1_AUTH				'H'
@@ -275,7 +276,7 @@ struct vdfs4_iextent {
 struct vdfs4_comp_extent {
 	union {
 		char magic[2];
-		__le16 profiled_prio;
+		__le16 block_index;
 	};
 	__le16 flags;
 	__le32 len_bytes;
@@ -303,6 +304,14 @@ struct vdfs4_comp_file_descr {
  * vdfs4_fork structure.
  */
 #define VDFS4_EXTENTS_COUNT_IN_FORK	9
+#define VDFS4_INLINE_DATA_MAX_SIZE	200 /* sizeof(struct vdfs4_fork_info) */
+#define VDFS4_COMP_INLINE_DATA_MAX_SIZE (196) /* sizeof(struct vdfs4_fork_info) - 4 */
+struct vdfs4_comp_inline_data {
+	__u8 comp_type[3];
+	__u8 comp_size;
+	__u8 data[VDFS4_COMP_INLINE_DATA_MAX_SIZE];
+};
+
 /**
  * @brief	The VDFS4 fork structure.
  */
@@ -313,9 +322,15 @@ struct vdfs4_fork {
 	 * allocated for file system object under last actual
 	 * snapshot in this fork */
 	__le64			total_blocks_count;
-	/** The set of extents which describe file system
-	 * object's blocks placement */
-	struct vdfs4_iextent	extents[VDFS4_EXTENTS_COUNT_IN_FORK];
+	union {
+		/*
+		 * The set of extents which describe file system
+		 * object's blocks placement
+		 */
+		struct vdfs4_iextent	extents[VDFS4_EXTENTS_COUNT_IN_FORK];
+		__u8 inline_data[VDFS4_INLINE_DATA_MAX_SIZE];
+		struct vdfs4_comp_inline_data comp_inline_data;
+	};
 };
 
 /* Snapshots Management */
@@ -526,8 +541,11 @@ struct vdfs4_extended_super_block {
 	/** Write statistics */
 /*688*/	__le64			kbytes_written;
 
+        /** Meta HashTable extent */
+/*690*/ struct vdfs4_extent     meta_hashtable_area;
+
 	/** Reserved */
-/*68C*/	__u8			reserved[876];
+/*6A0*/	__u8			reserved[860];
 
 	/** Extended superblock checksum */
 /*9FC*/	__le32			checksum;
@@ -706,7 +724,7 @@ struct vdfs4_raw_btree_head {
 	/** Padding */
 	__u8 padding[2];
 	/** Starting byte of free bnode bitmap, bitmap follows this structure */
-	__u8 bitmap[0];
+	__u8 bitmap[];
 };
 
 /**

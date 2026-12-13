@@ -19,36 +19,29 @@
  * USA.
  */
 
+#include <linux/vmalloc.h>
 #include "vdfs4.h"
 #include "debug.h"
-#if (LINUX_VERSION_CODE >= KERNEL_VERSION(5,9,0))
-#include <linux/blkdev.h>
-#endif
 
 #ifdef VDFS4_DEBUG_DUMP
 static inline void dump_bnode(void *data, struct page **pages,
-		unsigned int page_per_node, unsigned int node_size_bytes) {
-	int count;
-
+		unsigned int page_per_node, unsigned int node_size_bytes)
+{
 	if (*pages)
-		for (count = 0; count < (int)page_per_node; count++)
-			VDFS4_NOTICE("index:%lu phy addr:0x%llx\n",
-				pages[count]->index,
-				(unsigned long long int)
-				page_to_phys(pages[count]));
+		vdfs4_print_pages_phy_addr(pages, (int)page_per_node);
 
-	VDFS4_MDUMP("", data, node_size_bytes);
+	VDFS4_MDUMP("bnode", data, node_size_bytes);
 }
 
 void vdfs4_dump_bnode(struct vdfs4_bnode *bnode, void *data)
 {
 	struct vdfs4_sb_info *sbi = bnode->host->sbi;
-	const char *device = sbi->sb->s_id;
+	const char *device = get_sid_from_sbi(sbi);
 
 	mutex_lock(&sbi->dump_meta);
 
-	VDFS4_NOTICE("VDFS4(%s): error in %pf", device,
-		__builtin_return_address(0));
+	VDFS4_WARNING("(%s): error in %ps", device,
+		      __builtin_return_address(0));
 	dump_bnode(data, bnode->pages, bnode->host->pages_per_node,
 			bnode->host->node_size_bytes);
 
@@ -57,20 +50,19 @@ void vdfs4_dump_bnode(struct vdfs4_bnode *bnode, void *data)
 
 void vdfs4_dump_basetable(struct vdfs4_sb_info *sbi,
 				struct vdfs4_base_table *table,
-				unsigned int table_size) {
-
-	struct vdfs4_base_table *base_t;
-	unsigned int length;
-
+				unsigned int table_size)
+{
 	if (table && table_size) {
-		VDFS4_MDUMP("dump base table:", (void *)table, table_size);
+		VDFS4_MDUMP("dump basetable:", (void*)table, table_size);
 	} else if (sbi) {
-		base_t = sbi->snapshot_info->base_t;
-		length = VDFS4_LAST_TABLE_INDEX(sbi, VDFS4_LSFILE)
-			* sizeof(struct vdfs4_base_table_record)
-			+ sizeof(struct vdfs4_base_table);
+		struct vdfs4_base_table *base_t;
+		unsigned int length;
 
-		VDFS4_MDUMP("dump base table:", base_t, length);
+		base_t = sbi->snapshot_info->base_t;
+		length = (unsigned int)base_t->descriptor.checksum_offset;
+		length += CRC32_SIZE;
+
+		VDFS4_MDUMP("dump basetable using sbi:", base_t, length);
 	}
 }
 #else
@@ -92,7 +84,6 @@ static int _free_debug_area(struct page **debug_pages,
 			__le64 page_count, void *debug_area)
 {
 	__le64 count;
-	/* sector_t  debug_page_count; *//* unused */
 
 	if (!debug_pages || !debug_area)
 		return -EINVAL;
@@ -142,6 +133,8 @@ static int _load_debug_area(struct vdfs4_sb_info *sbi,
 				__free_page(pages[count]);
 			}
 			kfree(pages);
+			VDFS4_WARNING("(NOMEM)(%s) cannot alloc page for debug area\n",
+				      get_sid_from_sbi(sbi));
 			return -ENOMEM;
 		}
 		lock_page(pages[count]);
@@ -195,7 +188,7 @@ static uint32_t _calc_crash_val(struct vdfs4_sb_info *sbi)
 	struct timespec64 ts;
 	u64 ret = 0;
 
-	ktime_get_real_ts64(&ts);
+	ktime_get_boottime_ts64(&ts);
 
 	if (!is_sbi_flag_set(sbi, IS_MOUNT_FINISHED))
 		ret = 10;	/* mount fail case */
@@ -254,8 +247,8 @@ static int _record_err_info(struct vdfs4_sb_info *sbi,
 	debug_map->dbg_info.err_count += 1;
 	count = _calc_crash_val(sbi);
 	debug_map->dbg_info.crash_val += count;
-	VDFS4_ERR("Crash Val : %d (Total : %d)\n", count,
-		debug_map->dbg_info.crash_val);
+	VDFS4_ERR("(%s) Crash Val : %d (Total : %d)\n",
+		  get_sid_from_sbi(sbi), count, debug_map->dbg_info.crash_val);
 
 	/* flush data */
 	debug_area_start = ((struct vdfs4_layout_sb *)
@@ -302,13 +295,13 @@ static int _get_err_count(void *debug_area, uint32_t *err_count)
 	return 0;
 }
 
-#ifndef CONFIG_VDFS4_DEBUG
 /**
  * @brief			get vdfs crash_val
  * @param [in] debug_area	vmapped debug area
  * @param [out] crash_val	crash_val of vdfs
  * @return			0 - if successfully or error code otherwise
  */
+#ifndef CONFIG_VDFS4_DEBUG
 static int _get_crash_val(void *debug_area, uint32_t *crash_val)
 {
 	struct vdfs_dbg_area_map *debug_map =
@@ -338,7 +331,6 @@ static int _get_crash_val(void *debug_area, uint32_t *crash_val)
 static unsigned int _print_volume_verification(
 		struct vdfs4_sb_info *sbi, void *debug_area)
 {
-	char bdev_name[BDEVNAME_SIZE];
 	struct vdfs_dbg_area_map *map =
 		(struct vdfs_dbg_area_map *)debug_area;
 	unsigned int result;
@@ -352,33 +344,33 @@ static unsigned int _print_volume_verification(
 		memcmp(map->magic, VDFS_DBG_AREA_MAGIC,
 		sizeof(VDFS_DBG_AREA_MAGIC) - 1)) {
 		VDFS4_WARNING("%s wrong magic or volume verification info (0x%x)\n",
-			bdevname(sbi->sb->s_bdev, bdev_name), result);
+			sbi->sb->s_id, result);
 		return result;
 	}
 
 	switch (result) {
 	case VDFS_DBG_VERIFY_MKFS:
 		VDFS4_NOTICE("%s volume mkfs on disk.\n",
-			bdevname(sbi->sb->s_bdev, bdev_name));
+			sbi->sb->s_id);
 		break;
 	case VDFS_DBG_VERIFY_START:
 		/* It was stopped while seret update. */
 		VDFS4_ERR("%s volume was stoped while updating.\n",
-			bdevname(sbi->sb->s_bdev, bdev_name));
+			sbi->sb->s_id);
 		break;
 	case VDFS_DBG_VERIFY_FAIL:
 		/* It used crc mismatch image file. */
 		VDFS4_ERR("%s was updated with invalid(crc mismatch) vdfs image.\n",
-			bdevname(sbi->sb->s_bdev, bdev_name));
+			sbi->sb->s_id);
 		break;
 	case VDFS_DBG_VERIFY_NODATA:
 		/* no data case (ex>otp,swu,dd,success update in seret, etc... */
 		VDFS4_NOTICE("%s update success or no volume verification info\n",
-			bdevname(sbi->sb->s_bdev, bdev_name));
+			sbi->sb->s_id);
 		break;
 	default:
 		VDFS4_WARNING("%s wrong volume verification info (0x%x)\n",
-			bdevname(sbi->sb->s_bdev, bdev_name), result);
+			sbi->sb->s_id, result);
 		break;
 	}
 
@@ -394,7 +386,6 @@ void vdfs4_print_volume_verification(struct vdfs4_sb_info *sbi)
 {
 	int rtn;
 	uint32_t err_cnt = 0;
-	char bdev_name[BDEVNAME_SIZE];
 	struct page **debug_pages = NULL;
 	int page_count = 0;
 	void *debug_area = NULL;
@@ -403,10 +394,13 @@ void vdfs4_print_volume_verification(struct vdfs4_sb_info *sbi)
 		return;
 
 	rtn = _load_debug_area(sbi, &debug_pages, &page_count, &debug_area);
-
 	if (rtn) {
-		VDFS4_ERR("Failed to read %s debug area.(rtn:%d)\n",
-			bdevname(sbi->sb->s_bdev, bdev_name), rtn);
+		if (rtn == -ENOMEM)
+			VDFS4_WARNING("Failed to read %s debug area.(rtn:%d)\n",
+				  sbi->sb->s_id, rtn);
+		else
+			VDFS4_ERR("Failed to read %s debug area.(rtn:%d)\n",
+				  sbi->sb->s_id, rtn);
 		return;
 	}
 
@@ -415,10 +409,10 @@ void vdfs4_print_volume_verification(struct vdfs4_sb_info *sbi)
 	rtn = _get_err_count(debug_area, &err_cnt);
 	if (rtn)
 		VDFS4_ERR("Failed to get '%s' volume err count.(rtn:%d)\n",
-			bdevname(sbi->sb->s_bdev, bdev_name), rtn);
+			sbi->sb->s_id, rtn);
 	if (err_cnt)
 		VDFS4_ERR("%s volume have error count (err_cnt:%u)\n",
-			  bdevname(sbi->sb->s_bdev, bdev_name), err_cnt);
+			  sbi->sb->s_id, err_cnt);
 
 	_free_debug_area(debug_pages, page_count, debug_area);
 }
@@ -433,7 +427,6 @@ void vdfs4_print_volume_verification(struct vdfs4_sb_info *sbi)
 int vdfs4_debug_get_err_count(struct vdfs4_sb_info *sbi, uint32_t *err_count)
 {
 	int rtn;
-	char bdev_name[BDEVNAME_SIZE];
 	struct page **debug_pages = NULL;
 	int page_count = 0;
 	void *debug_area = NULL;
@@ -442,8 +435,12 @@ int vdfs4_debug_get_err_count(struct vdfs4_sb_info *sbi, uint32_t *err_count)
 		return -EINVAL;
 	rtn = _load_debug_area(sbi, &debug_pages, &page_count, &debug_area);
 	if (rtn) {
-		VDFS4_ERR("Failed to load %s debug area.(rtn:%d)\n",
-			bdevname(sbi->sb->s_bdev, bdev_name), rtn);
+		if (rtn == -ENOMEM)
+			VDFS4_WARNING("Failed to load %s debug area.(rtn:%d)\n",
+				      sbi->sb->s_id, rtn);
+		else
+			VDFS4_ERR("Failed to load %s debug area.(rtn:%d)\n",
+				  sbi->sb->s_id, rtn);
 		return rtn;
 	}
 	rtn = _get_err_count(sbi, err_count);
@@ -459,7 +456,6 @@ int vdfs4_debug_get_err_count(struct vdfs4_sb_info *sbi, uint32_t *err_count)
 int vdfs4_debugarea_check(struct vdfs4_sb_info *sbi)
 {
 	int rtn;
-	char bdev_name[BDEVNAME_SIZE];
 	struct page **debug_pages = NULL;
 	unsigned int result;
 	int page_count = 0;
@@ -473,8 +469,12 @@ int vdfs4_debugarea_check(struct vdfs4_sb_info *sbi)
 
 	rtn = _load_debug_area(sbi, &debug_pages, &page_count, &debug_area);
 	if (rtn) {
-		VDFS4_ERR("Failed to load %s debug area.(rtn:%d)\n",
-			bdevname(sbi->sb->s_bdev, bdev_name), rtn);
+		if (rtn == -ENOMEM)
+			VDFS4_WARNING("Failed to load %s debug area.(rtn:%d)\n",
+				      sbi->sb->s_id, rtn);
+		else
+			VDFS4_ERR("Failed to load %s debug area.(rtn:%d)\n",
+				  sbi->sb->s_id, rtn);
 		/* return 0 as no problem */
 		return 0;
 	}
@@ -484,7 +484,7 @@ int vdfs4_debugarea_check(struct vdfs4_sb_info *sbi)
 	/* improperly update finished */
 	if (result == VDFS_DBG_VERIFY_START || result == VDFS_DBG_VERIFY_FAIL) {
 		VDFS4_ERR("%s image update or format was not finished completely\n",
-			bdevname(sbi->sb->s_bdev, bdev_name));
+			sbi->sb->s_id);
 		_free_debug_area(debug_pages, page_count, debug_area);
 		return -EINVAL;
 	}
@@ -495,13 +495,46 @@ int vdfs4_debugarea_check(struct vdfs4_sb_info *sbi)
 	_get_crash_val(debug_area, &crash_val);
 	if (unlikely(crash_val >= 100)) {
 		VDFS4_ERR("%s crash_val (%d) is bigger than 100\n",
-			bdevname(sbi->sb->s_bdev, bdev_name), crash_val);
+			sbi->sb->s_id, crash_val);
 		rtn = -EINVAL;
 	}
 #endif
 
 	_free_debug_area(debug_pages, page_count, debug_area);
 	return rtn;
+}
+
+/*
+ * Several callers pass a whole compression chunk, bnode, or bitmap here
+ * (anywhere from a few KB up to tens of KB) on an error path. print_hex_dump()
+ * has real per-line overhead, and on a noisy/loaded console that adds up to
+ * tens of seconds to minutes for a single dump - and these calls happen
+ * inline on the read() path, under the dump mutex below, so one slow dump
+ * stalls every other thread that hits an error at the same time. Cap it: this
+ * is a debug aid, not something that needs the full buffer to be useful.
+ */
+#define VDFS4_MDUMP_MAX_LEN 256
+
+void vdfs4_memory_dump(const char *desc, const void *buf, size_t len)
+{
+	static DEFINE_MUTEX(dump);
+	int prefix_type = DUMP_PREFIX_ADDRESS;
+
+#ifdef CONFIG_VD_RELEASE
+	prefix_type = DUMP_PREFIX_OFFSET;
+#endif
+
+	if (len > VDFS4_MDUMP_MAX_LEN)
+		len = VDFS4_MDUMP_MAX_LEN;
+
+	mutex_lock(&dump);
+
+	VDFS4_PRE_DUMP();
+	pr_err("vdfs4-DUMP: %s", desc);
+	print_hex_dump(KERN_ERR, "", prefix_type, 16, 1, buf, len, true);
+	VDFS4_POST_DUMP();
+
+	mutex_unlock(&dump);
 }
 
 int vdfs4_dump_to_disk(void *mapped_chunk, size_t chunk_length,
@@ -523,7 +556,7 @@ int vdfs4_dump_to_disk(void *mapped_chunk, size_t chunk_length,
 		loff_t pos;
 		ssize_t written;
 
-		pos = fd->f_path.dentry->d_inode->i_size;
+		pos = file_inode(fd)->i_size;
 
 		written = kernel_write(fd, mapped_chunk, chunk_length, &pos);
 		if (written < 0) {
@@ -582,12 +615,12 @@ static int vdfs4_dump_to_disk_all(struct vdfs4_sb_info *sbi,
 		_free_debug_area(pages, page_count, debug_area);
 	}
 
-	/* 4. kernel log dump */
-	VDFS4_ERR("kernel log dump start\n");
-#ifndef MODULE
-	vdfs4_dump_to_disk((void *)log_buf_addr_get(), log_buf_len_get(),
-				"vdfs_kernellog.dump");
-#endif
+	/*
+	 * 4. kernel log dump - log_buf_addr_get()/log_buf_len_get() are no
+	 * longer exported to modules on this kernel, so there's no direct
+	 * way to grab the ring buffer here any more; skip it.
+	 */
+	VDFS4_ERR("kernel log dump skipped (log buffer not accessible to modules)\n");
 	return 0;
 }
 
@@ -607,7 +640,6 @@ int vdfs4_record_err_dump_disk(struct vdfs4_sb_info *sbi,
 	const uint8_t *note, void *extra_buf, size_t extra_len)
 {
 	int rtn;
-	char bdev_name[BDEVNAME_SIZE];
 	struct page **debug_pages = NULL;
 	int page_count = 0;
 	void *debug_area = NULL;
@@ -626,8 +658,12 @@ int vdfs4_record_err_dump_disk(struct vdfs4_sb_info *sbi,
 
 	rtn = _load_debug_area(sbi, &debug_pages, &page_count, &debug_area);
 	if (rtn) {
-		VDFS4_ERR("Failed to load %s debug area.(rtn:%d)\n",
-			bdevname(sbi->sb->s_bdev, bdev_name), rtn);
+		if (rtn == -ENOMEM)
+			VDFS4_WARNING("Failed to load %s debug area.(rtn:%d)\n",
+				      sbi->sb->s_id, rtn);
+		else
+			VDFS4_ERR("Failed to load %s debug area.(rtn:%d)\n",
+				  sbi->sb->s_id, rtn);
 		return rtn;
 	}
 
@@ -637,10 +673,10 @@ int vdfs4_record_err_dump_disk(struct vdfs4_sb_info *sbi,
 	rtn = _get_err_count(debug_area, &err_cnt);
 	if (rtn)
 		VDFS4_ERR("Failed to get '%s' volume err count.(rtn:%d)\n",
-			bdevname(sbi->sb->s_bdev, bdev_name), rtn);
+			sbi->sb->s_id, rtn);
 	if (err_cnt)
 		VDFS4_ERR("%s volume have error count (err_cnt:%u)\n",
-			  bdevname(sbi->sb->s_bdev, bdev_name), err_cnt);
+			  sbi->sb->s_id, err_cnt);
 
 
 	/* 2. record error info into debug area */
@@ -648,7 +684,7 @@ int vdfs4_record_err_dump_disk(struct vdfs4_sb_info *sbi,
 				debug_pages, debug_area);
 	if (rtn) {
 		VDFS4_ERR("Failed to put %s err_info(rtn:%d)\n",
-			bdevname(sbi->sb->s_bdev, bdev_name), rtn);
+			sbi->sb->s_id, rtn);
 		rtn = -EINVAL;
 		goto dump_err;
 	}
@@ -681,6 +717,19 @@ void VDFS4_MESSAGE(const char *func, const int line, const char *prefix,
 	printk(KERN_ERR "%s%d:%s: %pV\n", prefix, line, func, &vaf);
 	vsnprintf(str, sizeof(str), fmt, ap);
 	va_end(ap);
+}
 
-	set_kpi_hw_error((char*)prefix, str);
+void vdfs4_print_pages_phy_addr(struct page **pages, unsigned int nr)
+{
+	int count;
+	pgoff_t index;
+	dma_addr_t phy_addr;
+
+	for (count = 0; count < nr; count++) {
+		index = page_folio(pages[count])->index;
+		phy_addr = page_to_phys(pages[count]);
+
+		VDFS4_WARNING("page index %lu phy addr:0x%08lx",
+			      (unsigned long)index, (unsigned long)phy_addr);
+	}
 }

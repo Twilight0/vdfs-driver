@@ -71,14 +71,15 @@ static int  __get_checksum_for_bnode(void *bnode_data,
 	if (is_sbi_flag_set(sbi, DO_NOT_CHECK_SIGN))
 		return 1;
 
-#if defined(CONFIG_VDFS4_DEBUG_AUTHENTICATION)
-	if (!sbi->raw_meta_hashtable) {
-		/* suppress warning log */
-		/* VDFS4_WARNING("No meta hashtable - skip to get checksum for bnode\n"); */
+	/* rw image doesn't have meta hashtable */
+	if (!sbi->orig_ro)
 		return 1;
-	}
-#endif
-	index = bnode->pages[0]->index >>
+
+	/* ro image without meta hashtable */
+	if (!sbi->raw_meta_hashtable)
+		return 1;
+
+	index = page_folio(bnode->pages[0])->index >>
 			(sbi->log_super_page_size - PAGE_SHIFT);
 
 	switch (btree->btree_type) {
@@ -92,7 +93,7 @@ static int  __get_checksum_for_bnode(void *bnode_data,
 		ino = VDFS4_XATTR_TREE_INO;
 		break;
 	default:
-		VDFS4_ERR("Invalid btree_type : %d\n", btree->btree_type);
+		VDFS4_ERR("(%s) Invalid btree_type : %d\n", get_sid_from_sbi(sbi), btree->btree_type);
 		VDFS4_BUG(sbi);
 	}
 
@@ -100,13 +101,9 @@ static int  __get_checksum_for_bnode(void *bnode_data,
 	crc_on_hashtable = vdfs4_get_meta_hashtable(sbi, ino);
 
 	if (crc_on_bnode != crc_on_hashtable[index]) {
-#if defined(CONFIG_VDFS4_DEBUG_AUTHENTICATION)
-		/* suppress warning log */
-		/* VDFS4_WARNING("wrong bnode hash bnode:%x hashtable:%x\n",
-		      crc_on_bnode, crc_on_hashtable[index]); */
-#else
+		VDFS4_ERR("(%s) wrong bnode hash bnode:%x hashtable:%x\n",
+			  get_sid_from_sbi(sbi), crc_on_bnode, crc_on_hashtable[index]);
 		return 0;
-#endif
 	}
 	return 1;
 }
@@ -124,11 +121,11 @@ static void free_bnode(struct vdfs4_bnode *bnode);
  * @param [in]	fmt	Error message string
  * @return		void
  */
-void vdfs4_dump_panic_remount(struct vdfs4_bnode *bnode, uint32_t err_type,
+void vdfs4_dump_panic(struct vdfs4_bnode *bnode, unsigned int err_type,
 		const char *fmt, ...)
 {
 	struct vdfs4_sb_info *sbi = bnode->host->sbi;
-	const char *device = sbi->sb->s_id;
+	const char *device = get_sid_from_sbi(sbi);
 	struct va_format vaf;
 	va_list args;
 
@@ -136,8 +133,8 @@ void vdfs4_dump_panic_remount(struct vdfs4_bnode *bnode, uint32_t err_type,
 	vaf.fmt = fmt;
 	vaf.va = &args;
 
-	VDFS4_NOTICE("VDFS4(%s): error in %pf, %pV\n", device,
-			__builtin_return_address(0), &vaf);
+	VDFS4_ERR("(%s): error in %ps, %pV\n", device,
+		  __builtin_return_address(0), &vaf);
 	va_end(args);
 
 	vdfs4_dump_bnode(bnode, bnode->data);
@@ -147,7 +144,7 @@ void vdfs4_dump_panic_remount(struct vdfs4_bnode *bnode, uint32_t err_type,
 			(void *)bnode->data, bnode->host->node_size_bytes);
 
 #ifdef CONFIG_VDFS4_PANIC_ON_ERROR
-	panic("VDFS4(%s): forced kernel panic after fatal error\n", device);
+	panic("(%s): forced kernel panic after fatal error\n", device);
 #else
 	if (!(sbi->sb->s_flags & MS_RDONLY)) {
 		VDFS4_WARNING("VDFS4(%s): remount to read-only mode\n", device);
@@ -172,7 +169,7 @@ static int read_or_create_bnode_data(struct vdfs4_bnode *bnode, int create,
 	int ret;
 	int count;
 	int type = VDFS4_META_READ;
-	int reread_count = 0;
+	int reread_count = VDFS4_META_REREAD_BNODE;
 
 	page_idx = (unsigned long)bnode->node_id *
 				(unsigned long)btree->pages_per_node;
@@ -196,17 +193,14 @@ do_reread:
 	if (bnode->mode == VDFS4_BNODE_MODE_RO)
 		prot = PAGE_KERNEL_RO;
 #endif
-#if (LINUX_VERSION_CODE >= KERNEL_VERSION(5,8,0))
-	data = vdfs4_vm_map_ram(bnode->pages, btree->pages_per_node, -1);
-#else
 	data = vdfs4_vm_map_ram(bnode->pages, btree->pages_per_node, -1, prot);
-#endif
 	if (!data) {
-		VDFS4_ERR("unable to vmap %d pages", btree->pages_per_node);
+		VDFS4_WARNING("unable to vmap %d pages", btree->pages_per_node);
 		ret = -ENOMEM;
 		release_pages(bnode->pages, (int)btree->pages_per_node);
 		dump_stack();
-		vdfs4_fatal_error(bnode->host->sbi, "vm_map_ram fails");
+		vdfs4_fatal_error(bnode->host->sbi, 0, 0, "vm_map_ram fails");
+		/* TODO : need retry ? */
 		goto err_read;
 	}
 
@@ -225,34 +219,28 @@ do_reread:
 
 	if (!create && bnode->node_id != 0 &&
 			*(u16 *)data != VDFS4_NODE_DESCR_MAGIC) {
-		VDFS4_ERR("Wrong bnode magic(%s,type:%u,mode:%u):"
-				"magic:%#x,addr:0x%p,inode=%lu,bnode=%d",
-				btree->sbi->sb->s_id, btree->btree_type,
-				bnode->mode, *(u16 *)data, data,
-				btree->inode->i_ino, bnode->node_id);
+		VDFS4_ERR("Wrong bnode magic(%s,type:%u,mode:%u):magic:%#x,addr:0x%p,inode=%lu,bnode=%d",
+			  get_sid_from_sbi(btree->sbi), btree->btree_type,
+			  bnode->mode, *(u16 *)data, data,
+			  btree->inode->i_ino, bnode->node_id);
 		goto err_exit_vunmap;
 	}
 	if (!create && !PageDirty(bnode->pages[0]) &&
 			(btree->btree_type < VDFS4_BTREE_INST_CATALOG)) {
-		u16 magic_len = 4;
-		void *__version = (char *)data + magic_len;
+		__le64 real_version, version;
 
-		__le64 real_version, version = vdfs4_get_page_version(
-				bnode->host->sbi, btree->inode, page_idx);
-
-		real_version = *((__le64 *)(__version));
+		real_version = VDFS4_BTREE_VERSION(data);
+		version = vdfs4_get_page_version(bnode->host->sbi,
+						 btree->inode, page_idx);
 		if (real_version != version) {
-			VDFS4_ERR("METADATA PAGE VERSION MISMATCH"
-					"(%s, type:%u,mode:%u):"
-					"inode_num-%lu,bnode_num-%u,addr:0x%p,"
-					" must be - %u.%u,"
-					" real - %u.%u",
-					btree->sbi->sb->s_id, btree->btree_type,
-					bnode->mode, btree->inode->i_ino, bnode->node_id,
-					data, VDFS4_MOUNT_COUNT(version),
-					VDFS4_SYNC_COUNT(version),
-					VDFS4_MOUNT_COUNT(real_version),
-					VDFS4_SYNC_COUNT(real_version));
+			VDFS4_ERR("METADATA PAGE VERSION MISMATCH(%s, type:%u,mode:%u):inode_num-%lu,bnode_num-%u,addr:0x%p, must be - %u.%u, real - %u.%u",
+				  get_sid_from_sbi(btree->sbi), btree->btree_type,
+				  bnode->mode, btree->inode->i_ino,
+				  bnode->node_id, data,
+				  VDFS4_MOUNT_COUNT(version),
+				  VDFS4_SYNC_COUNT(version),
+				  VDFS4_MOUNT_COUNT(real_version),
+				  VDFS4_SYNC_COUNT(real_version));
 			goto err_exit_vunmap;
 		}
 	}
@@ -268,12 +256,11 @@ do_reread:
 		verify_hash = __get_checksum_for_bnode(data, btree, bnode, &from_disk);
 
 		if (!verify_hash || from_disk != calculated) {
-			VDFS4_ERR("CRC mismatch(%s,type:%u,mode:%u,verify_hash:%d):"
-					"(Btree Inode id:%lu,Bnode id:%u,addr:0x%p)(calc:%#x,read:%#x)",
-					btree->sbi->sb->s_id, btree->btree_type,
-					bnode->mode, verify_hash,
-					btree->inode->i_ino, bnode->node_id, data,
-					calculated, from_disk);
+			VDFS4_ERR("CRC mismatch(%s,type:%u,mode:%u,verify_hash:%d):(Btree Inode id:%lu,Bnode id:%u,addr:0x%p)(calc:%#x,read:%#x)",
+				  get_sid_from_sbi(btree->sbi), btree->btree_type,
+				  bnode->mode, verify_hash,
+				  btree->inode->i_ino, bnode->node_id, data,
+				  calculated, from_disk);
 			destroy_layout(bnode->host->sbi);
 			goto err_exit_vunmap;
 		}
@@ -290,12 +277,13 @@ do_reread:
 		vdfs4_bnode_sanity_check(bnode);
 #endif
 
-	/* temporary code: first time we read incorrectly, next time
-	it was ok. Need to know if such situation can really happen */
-	if (reread_count != 0)
-		vdfs4_fatal_error(bnode->host->sbi,
-		"wrong data read from mmc, need to investigate (try %d/%d)",
-		reread_count, VDFS4_META_REREAD_BNODE);
+	/* first time we read incorrectly, next time it was ok.
+	   Need to know if such situation can really happen */
+	if (reread_count != VDFS4_META_REREAD_BNODE)
+		VDFS4_ERR("(%s) wrong data read from mmc, need to investigate (try %d/%d)",
+			  get_sid_from_sbi(btree->sbi),
+			  VDFS4_META_REREAD_BNODE - (reread_count + 1),
+			  VDFS4_META_REREAD_BNODE);
 
 	return 0;
 
@@ -306,23 +294,20 @@ err_exit_vunmap:
 	vdfs4_dump_bnode(bnode, data);
 	vdfs4_dump_basetable(VDFS4_SB(btree->inode->i_sb), NULL, 0);
 
-	vdfs4_record_err_dump_disk(btree->sbi, VDFS4_DEBUG_ERR_BNODE_READ,
-		 btree->btree_type, page_idx, "bnode read err",
-		 (void *)data, bnode->host->node_size_bytes);
-
 	vm_unmap_ram(data, btree->pages_per_node);
 	release_pages(bnode->pages, (int)btree->pages_per_node);
 	memset(bnode->pages, 0, sizeof(struct page *) * btree->pages_per_node);
 
-	if (reread_count < VDFS4_META_REREAD_BNODE) {
-		reread_count++;
-		VDFS4_ERR("do bnode re-read %d", reread_count);
+	if (--reread_count >= 0) {
+		VDFS4_ERR("do bnode re-read %d",
+			VDFS4_META_REREAD - reread_count);
 		goto do_reread;
 	}
 
 	ret = -EINVAL;
 	if (is_sbi_flag_set(btree->sbi, IS_MOUNT_FINISHED))
-		vdfs4_fatal_error(bnode->host->sbi, "file: bnode validate");
+		vdfs4_fatal_error(bnode->host->sbi, VDFS4_DEBUG_ERR_BNODE_VALIDATE,
+				0, "file: bnode validate");
 
 err_read:
 	/* publish error code */
@@ -412,8 +397,10 @@ struct vdfs4_bnode *vdfs4_get_bnode(struct vdfs4_btree *btree,
 		 * recursevely, so, its wrong behaviour if ref_count > 2
 		 */
 		if (mode == VDFS4_BNODE_MODE_RW && bnode->ref_count > 2) {
-			VDFS4_ERR("bnode %d ref_count %d",
-					bnode->node_id, bnode->ref_count);
+			VDFS4_ERR("(%s) bnode %d ref_count %d",
+				  get_sid_from_sbi(btree->sbi),
+				  bnode->node_id,
+				  bnode->ref_count);
 		}
 		mutex_unlock(&btree->hash_lock);
 		wait_event(bnode_wq, bnode->data != NULL);
@@ -454,9 +441,8 @@ struct vdfs4_bnode *vdfs4_alloc_new_bnode(struct vdfs4_btree *btree)
 		return ERR_PTR(-ENOSPC);
 
 	if (__test_and_set_bit((int)bitmap->first_free_id, bitmap->data)) {
-		vdfs4_dump_panic_remount(
-			btree->head_bnode, VDFS4_DEBUG_ERR_BNODE_ALLOC,
-			"cannot allocate bnode id");
+		vdfs4_dump_panic(btree->head_bnode, VDFS4_DEBUG_ERR_BNODE_ALLOC,
+				"cannot allocate bnode id");
 		return ERR_PTR(-EFAULT);
 	}
 
@@ -492,12 +478,12 @@ static void mark_bnode_accessed(struct vdfs4_bnode *bnode)
 {
 	unsigned int i;
 
-	if (!bnode->pages[0] || PageActive(bnode->pages[0]))
+	if (!bnode->pages[0] || folio_test_active(page_folio(bnode->pages[0])))
 		return;
 
 	for (i = 0; i < bnode->host->pages_per_node; i++) {
 		/* force page activation */
-		SetPageReferenced(bnode->pages[i]);
+		folio_set_referenced(page_folio(bnode->pages[i]));
 		mark_page_accessed(bnode->pages[i]);
 	}
 }
@@ -548,11 +534,10 @@ void vdfs4_put_bnode(struct vdfs4_bnode *bnode)
 	struct vdfs4_btree *btree = bnode->host;
 
 	mutex_lock(&btree->hash_lock);
-	if (bnode->ref_count <= 0) {
-		vdfs4_dump_panic_remount(
-			btree->head_bnode, VDFS4_DEBUG_ERR_BNODE_PUT,
-			"ref count less 0");
-	}
+	if (bnode->ref_count <= 0)
+		vdfs4_dump_panic(btree->head_bnode, VDFS4_DEBUG_ERR_BNODE_PUT,
+				"ref count less 0");
+
 	if (--bnode->ref_count == 0)
 		unhash_bnode(bnode);
 	else
@@ -612,7 +597,8 @@ int vdfs4_check_bnode_reserve(struct vdfs4_btree *btree, int force_insert)
 			btree->inode->i_ino) + 1lu;
 	up_read(&btree->sbi->snapshot_info->tables_lock);
 
-	used_bnodes = btree->bitmap->bits_num - btree->bitmap->free_num;
+	used_bnodes = (pgoff_t)btree->bitmap->bits_num
+			- (pgoff_t)btree->bitmap->free_num;
 
 	free_bnodes = available_bnodes - used_bnodes;
 
@@ -648,17 +634,15 @@ int vdfs4_destroy_bnode(struct vdfs4_bnode *bnode)
 
 
 	if (bnode_id == VDFS4_INVALID_NODE_ID) {
-		vdfs4_dump_panic_remount(
-			bnode, VDFS4_DEBUG_ERR_BNODE_DESTROY,
-			"invalid bnode id %u", bnode_id);
+		vdfs4_dump_panic(bnode, VDFS4_DEBUG_ERR_BNODE_DESTROY,
+				"invalid bnode id %u", bnode_id);
 		return -EINVAL;
 	}
 
 	mutex_lock(&btree->hash_lock);
 	if (--bnode->ref_count != 0) {
-		vdfs4_dump_panic_remount(
-			bnode, VDFS4_DEBUG_ERR_BNODE_DESTROY,
-			"invalid ref count %d", bnode->ref_count);
+		vdfs4_dump_panic(bnode, VDFS4_DEBUG_ERR_BNODE_DESTROY,
+				"invalid ref count %d", bnode->ref_count);
 		mutex_unlock(&btree->hash_lock);
 		return -EFAULT;
 	}
@@ -669,9 +653,8 @@ int vdfs4_destroy_bnode(struct vdfs4_bnode *bnode)
 	free_bnode(bnode);
 
 	if (!vdfs4_test_and_clear_bit((int)bnode_id, bitmap->data)) {
-		vdfs4_dump_panic_remount(
-			btree->head_bnode, VDFS4_DEBUG_ERR_BNODE_DESTROY,
-			"already clear bit %u", bnode_id);
+		vdfs4_dump_panic(btree->head_bnode, VDFS4_DEBUG_ERR_BNODE_DESTROY,
+				"already clear bit %u", bnode_id);
 		return -EFAULT;
 	}
 
@@ -743,11 +726,10 @@ void vdfs4_destroy_free_bnode_bitmap(struct vdfs4_bnode_bitmap *bitmap)
 void vdfs4_mark_bnode_dirty(struct vdfs4_bnode *node)
 {
 	VDFS4_BUG_ON(!node, NULL);
-	if (node->mode != VDFS4_BNODE_MODE_RW) {
-		vdfs4_dump_panic_remount(
-			node, VDFS4_DEBUG_ERR_BNODE_DIRTY,
-			"invalid bnode mode %u", node->mode);
-	}
+	if (node->mode != VDFS4_BNODE_MODE_RW)
+		vdfs4_dump_panic(node, VDFS4_DEBUG_ERR_BNODE_DIRTY,
+				"invalid bnode mode %u", node->mode);
+
 	vdfs4_assert_btree_write(node->host);
 	vdfs4_add_chunk_bnode(node->host->sbi, node->pages);
 }
@@ -755,20 +737,24 @@ void vdfs4_mark_bnode_dirty(struct vdfs4_bnode *node)
 int vdfs4_check_and_sign_dirty_bnodes(struct page **page,
 		struct vdfs4_btree *btree, __u64 version)
 {
+	bool ret;
 	void *bnode_data;
 
 	bnode_data = vdfs4_vm_map_ram(page, btree->pages_per_node,
-#if (LINUX_VERSION_CODE >= KERNEL_VERSION(5,8,0))
-				-1);
-#else
 				-1, PAGE_KERNEL);
-#endif
 	if (!bnode_data) {
-		VDFS4_ERR("can not allocate virtual memory");
+		VDFS4_ERR("(%s) can not allocate virtual memory",
+			  get_sid_from_sbi(btree->sbi));
 		return -ENOMEM;
 	}
 #ifdef CONFIG_VDFS4_META_SANITY_CHECK
-	vdfs4_meta_sanity_check_bnode(bnode_data, btree, page[0]->index);
+	ret = vdfs4_meta_sanity_check_bnode(bnode_data, btree, page_folio(page[0])->index);
+	if (!ret) {
+		VDFS4_WARNING("(%s) bnode sanity check error",
+			      get_sid_from_sbi(btree->sbi));
+		vm_unmap_ram(bnode_data, btree->pages_per_node);
+		return -EFAULT;
+	}
 #endif
 	memcpy((char *)bnode_data + 4, &version, VERSION_SIZE);
 #ifdef CONFIG_VDFS4_META_SANITY_CHECK

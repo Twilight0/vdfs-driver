@@ -38,6 +38,7 @@ enum vdfs_trace_ops_type {
 	vdfs_trace_fops_splice_read,
 	vdfs_trace_fops_open,
 	vdfs_trace_fops_fsync,
+	vdfs_trace_fops_fallocate,
 	/* req operations */
 	vdfs_trace_req_read,
 	vdfs_trace_req_read_meta,
@@ -53,11 +54,10 @@ enum vdfs_trace_ops_type {
 	vdfs_trace_decomp_sw,
 	/* inode operations */
 	vdfs_trace_iops_lookup,
-	vdfs_trace_iops_follow_link,
+	vdfs_trace_iops_get_link,
 	vdfs_trace_iops_permission,
 	vdfs_trace_iops_get_acl,
 	vdfs_trace_iops_readlink,
-	vdfs_trace_iops_put_link,
 	vdfs_trace_iops_create,
 	vdfs_trace_iops_link,
 	vdfs_trace_iops_unlink,
@@ -72,7 +72,6 @@ enum vdfs_trace_ops_type {
 	vdfs_trace_iops_setxattr,
 	vdfs_trace_iops_getxattr,
 	vdfs_trace_iops_listxattr,
-	vdfs_trace_iops_removexattr,
 	/* address operations */
 	vdfs_trace_aops_readpage,
 	vdfs_trace_aops_readpages,
@@ -262,23 +261,26 @@ void vdfs_trace_fops_finish(vdfs_trace_data_t *trace,
  * fault
  */
 /* Function */
-vdfs_trace_data_t *vdfs_trace_fault_start(struct vm_area_struct *vma,
+vdfs_trace_data_t *vdfs_trace_fault_start(struct file *file,
 					unsigned long offset,
 					unsigned int pages,
 					unsigned int type);
 /* Macro */
-#define VT_FAULT_START(name, vma, offset, pages, type)			\
-	{ (name) = vdfs_trace_fault_start((vma), (offset), (pages), (type)); }
+#define VT_FAULT_START(name, file, offset, pages, type)			\
+	{ (name) = vdfs_trace_fault_start((file), (offset), (pages), (type)); }
 
 /*
  * inode operations
  */
 /* Function */
 vdfs_trace_data_t *vdfs_trace_iops_start(enum vdfs_trace_ops_type ops_type,
-					 struct dentry *dentry);
+					 struct dentry *dentry,
+					 struct inode *inode);
 /* Macro */
-#define VT_IOPS_START(name, op, dentry)					\
-	{ (name) = vdfs_trace_iops_start((op), (dentry)); }
+#define VT_IOPS_DENTRY_START(name, op, dentry)				\
+	{ (name) = vdfs_trace_iops_start((op), (dentry), NULL); }
+#define VT_IOPS_INODE_START(name, op, inode)				\
+	{ (name) = vdfs_trace_iops_start((op), NULL, (inode)); }
 
 /*
  * address operations
@@ -315,7 +317,7 @@ void vdfs_trace_decomp_finish(vdfs_trace_data_t *trace,
  * (mmc)request
  */
 /* Function */
-void vdfs_trace_insert_req(struct request *req);
+void vdfs_trace_insert_req(struct request *req, struct bio *bio);
 void vdfs_trace_complete_req(struct request *req, unsigned int nr_bytes);
 void vdfs_trace_update_req(struct request *req);
 
@@ -377,10 +379,11 @@ static inline void vdfs_trace_clear_buffer(void) {};
 #define VT_FOPS_RW_FINISH(name, op, hd_part, inode, file, pos, count)
 
 /* fault */
-#define VT_FAULT_START(name, vma, offset, pages, type)
+#define VT_FAULT_START(name, file, offset, pages, type)
 
 /* inode operations */
-#define VT_IOPS_START(name, op, dentry)
+#define VT_IOPS_DENTRY_START(name, op, dentry)
+#define VT_IOPS_INODE_START(name, op, inode)
 
 /* address operations */
 #define VT_AOPS_START(name, ops, inode, file, pos, len, is_sync)
@@ -390,7 +393,8 @@ static inline void vdfs_trace_clear_buffer(void) {};
 			 use_hash, is_canceled, is_uncompr)
 
 /* (mmc)request */
-static inline void vdfs_trace_insert_req(struct request *req) {};
+static inline void vdfs_trace_insert_req(struct request *req,
+					 struct bio *bio) {};
 static inline void vdfs_trace_complete_req(struct request *req,
 					   unsigned int nr_bytes) {};
 static inline void vdfs_trace_update_req(struct request *req) {};

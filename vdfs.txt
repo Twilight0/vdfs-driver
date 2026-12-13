@@ -392,6 +392,8 @@ surely committed to the storage before publishing new state of translation
 tables, and all tables themselves will be written before returning from
 syscall sync/fsync.
 
+  The WRITE_* wrappers were removed in linux5.4. It uses the REQ_* flags directly.
+So the WRITE_FLUSH_FUA replace with "REQ_PREFLUSH | REQ_FUA".
 
 7. VDFS4 ro-images installation
 ==============================

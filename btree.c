@@ -229,16 +229,14 @@ static int check_set_offset(struct vdfs4_bnode *bnode, unsigned int index,
 	vdfs4_bt_off_t *offset = vdfs4_get_offset_addr(bnode, index);
 
 	if (IS_ERR(offset) || !offset) {
-		vdfs4_dump_panic_remount(
-			bnode, VDFS4_DEBUG_ERR_NONE,
-			"offset is wrong %llu", offset);
+		vdfs4_dump_panic(bnode, VDFS4_DEBUG_ERR_NONE,
+				"offset is wrong %llu", offset);
 		return -EFAULT;
 	}
 
 	if (!is_offset_correct(bnode, new_val)) {
-		vdfs4_dump_panic_remount(
-			bnode, VDFS4_DEBUG_ERR_BNODE_OFFSET,
-			"new offset is wrong %llu", new_val);
+		vdfs4_dump_panic(bnode, VDFS4_DEBUG_ERR_BNODE_OFFSET,
+				"new offset is wrong %llu", new_val);
 		return -EFAULT;
 	}
 	*offset = new_val;
@@ -326,48 +324,49 @@ void *__vdfs4_get_next_btree_record(struct vdfs4_bnode **__bnode, int *index)
 }
 
 #ifdef CONFIG_VDFS4_META_SANITY_CHECK
-void vdfs4_bnode_sanity_check(struct vdfs4_bnode *bnode)
+bool vdfs4_bnode_sanity_check(struct vdfs4_bnode *bnode)
 {
 	struct vdfs4_gen_node_descr *bnode_desc = VDFS4_BNODE_DSCR(bnode);
 	struct vdfs4_btree *btree = bnode->host;
-	unsigned int max_bnode_size = btree->pages_per_node * PAGE_SIZE;
+	unsigned int max_bnode_size =
+		btree->pages_per_node * (unsigned int)PAGE_SIZE;
 	int record_count = le16_to_cpu(bnode_desc->recs_count);
 	int count;
 	vdfs4_bt_off_t offset, min_offset = max_bnode_size;
 	struct vdfs4_generic_key *key;
 
 	if (bnode->node_id == 0)
-		return;
+		return true;
 
 	if (record_count == 0) {
 		if (__get_offset(bnode, 0) !=
 			sizeof(struct vdfs4_gen_node_descr)) {
-			vdfs4_dump_panic_remount(
-				bnode, VDFS4_DEBUG_ERR_BNODE_SANITY,
-				"zero offset is broken");
+			vdfs4_dump_panic(bnode, VDFS4_DEBUG_ERR_BNODE_SANITY,
+					"zero offset is broken");
+			return false;
 		}
-		return;
+		return true;
 	}
 
 	if (le16_to_cpu(bnode_desc->free_space) > max_bnode_size) {
-		vdfs4_dump_panic_remount(
-			bnode, VDFS4_DEBUG_ERR_BNODE_SANITY,
-			"free is bigger than bnode (%u, %u)",
-			bnode_desc->free_space, max_bnode_size);
+		vdfs4_dump_panic(bnode, VDFS4_DEBUG_ERR_BNODE_SANITY,
+				"free is bigger than bnode (%u, %u)",
+				bnode_desc->free_space, max_bnode_size);
+		return false;
 	}
+
 	if (record_count > 1000) {
-		vdfs4_dump_panic_remount(
-			bnode, VDFS4_DEBUG_ERR_BNODE_SANITY,
-			"records count toooo big %d", record_count);
+		vdfs4_dump_panic(bnode, VDFS4_DEBUG_ERR_BNODE_SANITY,
+				"records count toooo big %d", record_count);
+		return false;
 	}
 
 	for (count = 0; count < record_count; count++) {
-		offset = __get_offset(bnode, (unsigned)count);
+		offset = __get_offset(bnode, (unsigned int)count);
 		if (!is_offset_correct(bnode, offset)) {
-			vdfs4_dump_panic_remount(
-				bnode, VDFS4_DEBUG_ERR_BNODE_SANITY,
-				"offset is broken %d %u", count, offset);
-			return;
+			vdfs4_dump_panic(bnode, VDFS4_DEBUG_ERR_BNODE_SANITY,
+					"offset is broken %d %u", count, offset);
+			return false;
 		}
 		min_offset = (min_offset > offset) ? offset : min_offset;
 	}
@@ -380,27 +379,29 @@ void vdfs4_bnode_sanity_check(struct vdfs4_bnode *bnode)
 		key = addr;
 		offset += key->record_len;
 		if (!is_offset_correct(bnode, offset)) {
-			vdfs4_dump_panic_remount(
-				bnode, VDFS4_DEBUG_ERR_BNODE_SANITY,
-				"record is broken %d %d", count, key->record_len);
-			return;
+			vdfs4_dump_panic(bnode, VDFS4_DEBUG_ERR_BNODE_SANITY,
+					"record is broken %d %d", count, key->record_len);
+			return false;
 		}
 	}
 
-	if (offset != __get_offset(bnode, (unsigned)record_count)) {
-		vdfs4_dump_panic_remount(
-			bnode, VDFS4_DEBUG_ERR_BNODE_SANITY,
-			"free space offset is broken %u, %u, %u",
-			offset, record_count,
-			__get_offset(bnode, (unsigned)record_count));
+	if (offset != __get_offset(bnode, (unsigned int)record_count)) {
+		vdfs4_dump_panic(bnode, VDFS4_DEBUG_ERR_BNODE_SANITY,
+				"free space offset is broken %u, %u, %u",
+				offset, record_count,
+				__get_offset(bnode, (unsigned int)record_count));
+		return false;
 	}
+
+	return true;
 }
+
 struct __vdfs4_bnode {
 	struct vdfs4_bnode bnode;
 	struct page *page;
 };
 
-void  vdfs4_meta_sanity_check_bnode(void *bnode_data, struct vdfs4_btree *btree,
+bool  vdfs4_meta_sanity_check_bnode(void *bnode_data, struct vdfs4_btree *btree,
 		pgoff_t index)
 {
 	struct vdfs4_gen_node_descr *bnode_desc;
@@ -418,7 +419,8 @@ void  vdfs4_meta_sanity_check_bnode(void *bnode_data, struct vdfs4_btree *btree,
 	bnode->mode = VDFS4_BNODE_MODE_RO;
 	bnode->host = btree;
 	bnode->data = bnode_desc;
-	vdfs4_bnode_sanity_check(bnode);
+
+	return vdfs4_bnode_sanity_check(bnode);
 }
 
 #endif
@@ -747,9 +749,8 @@ static int delete_from_node(struct vdfs4_bnode *bnode, int del_index)
 
 	if (!is_offset_correct(bnode, free_space_offset) ||
 			!is_offset_correct(bnode, del_offset)) {
-		vdfs4_dump_panic_remount(
-			bnode, VDFS4_DEBUG_ERR_BNODE_DELETE,
-			"free space offset is broken %u", free_space_offset);
+		vdfs4_dump_panic(bnode, VDFS4_DEBUG_ERR_BNODE_DELETE,
+				"free space offset is broken %u", free_space_offset);
 		return -EFAULT;
 	}
 
@@ -1265,8 +1266,8 @@ static int split_bnode(struct vdfs4_bnode *left_bnode,
 	return 0;
 
 restore_orig_bnode:
-	VDFS4_ERR("unable to split bnode %d - recovering original state",
-			left_bnode->node_id);
+	VDFS4_ERR("(%s) unable to split bnode %d - recovering original state",
+		  get_sid_from_sbi(btree->sbi), left_bnode->node_id);
 	orig_bnode.data = left_bnode->data;
 	memcpy(left_bnode, &orig_bnode, sizeof(orig_bnode));
 	memcpy(left_bnode->data, btree->split_buff, btree->node_size_bytes);
@@ -1501,7 +1502,7 @@ static int place_index_record(struct vdfs4_btree *btree,
 			traverse_data->bnode_id, VDFS4_BNODE_MODE_RW,
 			NULL, NULL, &pos, VDFS4_NOWAIT_BNODE_UNLOCK);
 	if (IS_ERR(bnode)) {
-		VDFS4_ERR("can not insert index");
+		VDFS4_ERR("(%s) can not insert index", get_sid_from_sbi(btree->sbi));
 		vdfs4_put_bnode(point_to_bnode);
 		return PTR_ERR(bnode);
 	}
@@ -1623,8 +1624,8 @@ struct vdfs4_btree_gen_record *vdfs4_btree_find(struct vdfs4_btree *btree,
 
 	raw_record = vdfs4_get_btree_record(bnode, pos);
 	if (IS_ERR(raw_record)) {
-		VDFS4_ERR("Unable to get record%d from bnode#%d",
-				pos, bnode->node_id);
+		VDFS4_ERR("(%s) Unable to get record%d from bnode#%d",
+			  get_sid_from_sbi(btree->sbi), pos, bnode->node_id);
 		err_ret = raw_record;
 		goto err_exit_put;
 	}
@@ -1838,16 +1839,13 @@ static int btree_merge(struct vdfs4_btree *tree, unsigned int left_bnode_id,
 	if (check_bnode_offset_area(left_bnode) ||
 			check_bnode_offset_area(right_bnode)) {
 
-		if (check_bnode_offset_area(left_bnode)) {
-			vdfs4_dump_panic_remount(
-				left_bnode, VDFS4_DEBUG_ERR_BNODE_MERGE,
-				"offset area brk(L)");
-		}
-		if (check_bnode_offset_area(right_bnode)) {
-			vdfs4_dump_panic_remount(
-				right_bnode, VDFS4_DEBUG_ERR_BNODE_MERGE,
-				"offset area brk(R)");
-		}
+		if (check_bnode_offset_area(left_bnode))
+			vdfs4_dump_panic(left_bnode, VDFS4_DEBUG_ERR_BNODE_MERGE,
+					"offset area brk(L)");
+
+		if (check_bnode_offset_area(right_bnode))
+			vdfs4_dump_panic(right_bnode, VDFS4_DEBUG_ERR_BNODE_MERGE,
+					"offset area brk(R)");
 
 		vdfs4_put_bnode(right_bnode);
 		vdfs4_put_bnode(left_bnode);
@@ -1881,8 +1879,7 @@ static int btree_merge(struct vdfs4_btree *tree, unsigned int left_bnode_id,
 
 		if (check_set_offset(left_bnode, record_index,
 					record_offset)) {
-			vdfs4_dump_panic_remount(
-				left_bnode, VDFS4_DEBUG_ERR_BNODE_MERGE,
+			vdfs4_dump_panic(left_bnode, VDFS4_DEBUG_ERR_BNODE_MERGE,
 				"offset is wrong %d - %u", record_index, record_offset);
 			return -EFAULT;
 		}
@@ -2282,7 +2279,8 @@ static int check_ordering_at_level(struct vdfs4_bnode *bnode)
 	rec_info->rec_pos.pos = 0;
 
 	if (IS_ERR(raw_record)) {
-		VDFS4_ERR("can't get record\n");
+		VDFS4_ERR("(%s) can't get record\n",
+			  get_sid_from_sbi(bnode->host->sbi));
 		vdfs4_release_record(new_record);
 		return -EINVAL;
 	}
@@ -2295,15 +2293,17 @@ static int check_ordering_at_level(struct vdfs4_bnode *bnode)
 			if (ret == -ENOENT)
 				return check_ret;
 
-			VDFS4_ERR("can't get record\n");
+			VDFS4_ERR("(%s) can't get record\n",
+				  get_sid_from_sbi(bnode->host->sbi));
 			return -EINVAL;
 		}
 		cmp_res = comp_fn((struct vdfs4_generic_key *) old_record.key,
 			(struct vdfs4_generic_key *) new_record->key);
 
 		if (cmp_res > 0) {
-			VDFS4_ERR("Key values aren't in increasing order\n"
-			"bnode id %d\n", bnode->node_id);
+			VDFS4_ERR("(%s) Key values aren't in increasing order\nbnode id %d\n",
+				  get_sid_from_sbi(bnode->host->sbi),
+				  bnode->node_id);
 			check_ret = -EINVAL;
 		}
 	}
@@ -2365,10 +2365,10 @@ static int check_btree_links_at_level(struct vdfs4_bnode *start_bnode)
 			goto err_exit;
 
 		if (VDFS4_PREV_BNODE_ID(bnode) != prev) {
-			VDFS4_ERR("prev bnode id mismatch in bnode#%u:"
-					" expected %u, was %u",
-					bnode->node_id, prev,
-					VDFS4_PREV_BNODE_ID(bnode));
+			VDFS4_ERR("(%s) prev bnode id mismatch in bnode#%u: expected %u, was %u",
+				  get_sid_from_sbi(btree->sbi),
+				  bnode->node_id, prev,
+				  VDFS4_PREV_BNODE_ID(bnode));
 			goto err_exit;
 		}
 
@@ -2384,16 +2384,16 @@ static int check_btree_links_at_level(struct vdfs4_bnode *start_bnode)
 					VDFS4_BNODE_MODE_RO);
 
 			if (IS_ERR(bnode)) {
-				VDFS4_ERR("Can not go through btree level: "
-						"error getting next bnode");
+				VDFS4_ERR("(%s) Can not go through btree level: error getting next bnode",
+					  get_sid_from_sbi(btree->sbi));
 				return PTR_ERR(bnode);
 			}
 
 			if (VDFS4_PREV_BNODE_ID(bnode) != prev) {
-				VDFS4_ERR("prev bnode id mismatch in bnode#%u:"
-						" expected %u, was %u",
-						bnode->node_id, prev,
-						VDFS4_PREV_BNODE_ID(bnode));
+				VDFS4_ERR("(%s) prev bnode id mismatch in bnode#%u: expected %u, was %u",
+					  get_sid_from_sbi(btree->sbi),
+					  bnode->node_id, prev,
+					  VDFS4_PREV_BNODE_ID(bnode));
 				goto err_exit;
 			}
 
@@ -2408,10 +2408,10 @@ static int check_btree_links_at_level(struct vdfs4_bnode *start_bnode)
 					dang_count);
 
 		if (VDFS4_NEXT_BNODE_ID(bnode) != next) {
-			VDFS4_ERR("next bnode id mismatch in bnode#%u: "
-					"expected %u, was %u",
-					bnode->node_id, next,
-					VDFS4_NEXT_BNODE_ID(bnode));
+			VDFS4_ERR("(%s) next bnode id mismatch in bnode#%u: expected %u, was %u",
+				  get_sid_from_sbi(btree->sbi),
+				  bnode->node_id, next,
+				  VDFS4_NEXT_BNODE_ID(bnode));
 			goto err_exit;
 		}
 		vdfs4_put_bnode(bnode);
@@ -2440,15 +2440,16 @@ static int check_btree_links_at_root_level(struct vdfs4_btree *btree)
 	while (curr != VDFS4_INVALID_NODE_ID) {
 		bnode = __vdfs4_get_bnode(btree, curr, VDFS4_BNODE_MODE_RO);
 		if (IS_ERR(bnode)) {
-			VDFS4_ERR("Can not get_bnode during check");
+			VDFS4_ERR("(%s) Can not get_bnode during check",
+				  get_sid_from_sbi(btree->sbi));
 			return PTR_ERR(bnode);
 		}
 
 		if (VDFS4_PREV_BNODE_ID(bnode) != prev) {
-			VDFS4_ERR("prev bnode id mismatch in bnode#%u:"
-					" expected %u, was %u",
-					bnode->node_id, prev,
-					VDFS4_PREV_BNODE_ID(bnode));
+			VDFS4_ERR("(%s) prev bnode id mismatch in bnode#%u: expected %u, was %u",
+				  get_sid_from_sbi(btree->sbi),
+				  bnode->node_id, prev,
+				  VDFS4_PREV_BNODE_ID(bnode));
 		}
 
 		if (VDFS4_NEXT_BNODE_ID(bnode) == VDFS4_INVALID_NODE_ID) {
@@ -2496,7 +2497,8 @@ int vdfs4_check_btree_links(struct vdfs4_btree *btree, int *dang_num)
 
 		record = vdfs4_get_btree_record(bnode, 0);
 		if (IS_ERR(record)) {
-			VDFS4_ERR("Can't get record\n");
+			VDFS4_ERR("(%s) Can't get record\n",
+				   get_sid_from_sbi(btree->sbi));
 			return -1;
 		}
 
@@ -2524,7 +2526,8 @@ int vdfs4_check_btree_records_order(struct vdfs4_btree *btree)
 
 		record = vdfs4_get_btree_record(bnode, 0);
 		if (IS_ERR(record)) {
-			VDFS4_ERR("Can't get record\n");
+			VDFS4_ERR("(%s) Can't get record\n",
+				  get_sid_from_sbi(btree->sbi));
 			return -1;
 		}
 

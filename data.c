@@ -26,11 +26,7 @@
 #include <linux/mpage.h>
 #include <linux/writeback.h>
 #include <linux/backing-dev.h>
-#if (LINUX_VERSION_CODE < KERNEL_VERSION(5,7,0))
 #include <linux/blkdev.h>
-#else
-#include <linux/part_stat.h>
-#endif
 #include <linux/bio.h>
 #include <linux/pagemap.h>
 #include <linux/pagevec.h>
@@ -40,34 +36,33 @@
 #include "vdfs4.h"
 #include "debug.h"
 #include <linux/vdfs_trace.h>	/* FlashFS : vdfs-trace */
+#include "decomp_trace.h"	/* FlashFS : decomp-trace */
 
 #ifdef CONFIG_VDFS4_HW_DECOMPRESS_SUPPORT
-#include <mach/hw_decompress.h>
+#include <linux/mmc/hw_decompress_interface.h>
 #endif
 
 /**
  * @brief		Finalize IO writing.
  * param [in]	bio	BIO structure to be written.
- * param [in]	err	With error or not.
  * @return	void
  */
 static void end_io_write(struct bio *bio)
 {
-	struct bio_vec *bvec = bio->bi_io_vec + bio->bi_vcnt - 1;
+	struct page *page;
+	struct bio_vec *bv;
+	struct bvec_iter_all iter_all;
 
-	do {
-		struct page *page = bvec->bv_page;
+	bio_for_each_segment_all(bv, bio, iter_all) {
+		page = bv->bv_page;
+		prefetchw(&page->flags);
 
-		if (--bvec >= bio->bi_io_vec)
-			prefetchw(&bvec->bv_page->flags);
 		if (bio->bi_status) {
-			SetPageError(page);
 			if (page->mapping)
 				set_bit(AS_EIO, &page->mapping->flags);
 		}
 		end_page_writeback(page);
-	} while (bvec >= bio->bi_io_vec);
-
+	}
 	if (bio->bi_private)
 		complete(bio->bi_private);
 	bio_put(bio);
@@ -80,22 +75,21 @@ static void end_io_write(struct bio *bio)
  */
 static void read_end_io(struct bio *bio)
 {
-	struct bio_vec *bvec = bio->bi_io_vec + bio->bi_vcnt - 1;
+	struct page *page;
+	struct bio_vec *bv;
+	struct bvec_iter_all iter_all;
 	struct completion *wait = bio->bi_private;
 
-	do {
-		struct page *page = bvec->bv_page;
-
-		if (--bvec >= bio->bi_io_vec)
-			prefetchw(&bvec->bv_page->flags);
+	bio_for_each_segment_all(bv, bio, iter_all) {
+		page = bv->bv_page;
+		prefetchw(&page->flags);
 
 		if (!bio->bi_status) {
 			SetPageUptodate(page);
 		} else {
 			ClearPageUptodate(page);
-			SetPageError(page);
 		}
-	} while (bvec >= bio->bi_io_vec);
+	}
 	complete(wait);
 	bio_put(bio);
 }
@@ -112,7 +106,7 @@ static struct bio *__allocate_new_bio(struct block_device *bdev,
 {
 	gfp_t gfp_flags = GFP_NOFS | __GFP_HIGH;
 	struct bio *bio = NULL;
-	sector_t s_count = (sector_t)(bdev->bd_inode->i_size >>
+	sector_t s_count = (sector_t)(bdev_nr_bytes(bdev) >>
 			SECTOR_SIZE_SHIFT);
 	sector_t s_nr_vecs = (sector_t) nr_vecs * SECTOR_PER_PAGE;
 
@@ -120,17 +114,15 @@ static struct bio *__allocate_new_bio(struct block_device *bdev,
 		((first_sector + s_nr_vecs) > s_count))
 		return ERR_PTR(-EFAULT);
 
-	bio = bio_alloc(gfp_flags, nr_vecs);
+	bio = bio_alloc(bdev, nr_vecs, 0, gfp_flags);
 
 	if (bio == NULL && (current->flags & PF_MEMALLOC)) {
 		while (!bio && (nr_vecs /= 2))
-			bio = bio_alloc(gfp_flags, nr_vecs);
+			bio = bio_alloc(bdev, nr_vecs, 0, gfp_flags);
 	}
 
-	if (bio) {
-		bio_set_dev(bio, bdev);
+	if (bio)
 		bio->bi_iter.bi_sector = first_sector;
-	}
 
 	return bio;
 }
@@ -142,7 +134,7 @@ int vdfs4_get_table_sector(struct vdfs4_sb_info *sbi, sector_t iblock,
 	struct vdfs4_layout_sb *l_sb = sbi->raw_superblock;
 	struct vdfs4_extent *extent_table = &l_sb->exsb.tables;
 
-	sector_t max_size = (sector_t)(sbi->sb->s_bdev->bd_inode->i_size >>
+	sector_t max_size = (sector_t)(bdev_nr_bytes(sbi->sb->s_bdev) >>
 			SECTOR_SIZE_SHIFT);
 
 	if (iblock > le64_to_cpu(extent_table->length))
@@ -167,9 +159,10 @@ static void show_all_meta_extents(struct vdfs4_sb_info *sbi)
 		if (!le64_to_cpu(extents->begin))
 			continue;
 
-		VDFS4_ERR("[%d] begin:%lld, length:%lld", count,
-				le64_to_cpu(extents->begin),
-				le64_to_cpu(extents->length));
+		VDFS4_ERR("(%s) [%d] begin:%lld, length:%lld",
+			  get_sid_from_sbi(sbi), count,
+			  le64_to_cpu(extents->begin),
+			  le64_to_cpu(extents->length));
 		extents++;
 	}
 }
@@ -197,10 +190,29 @@ static int get_meta_block(struct vdfs4_sb_info *sbi, sector_t iblock,
 		extents++;
 	}
 
-	VDFS4_ERR("Fail to find matched one with %llu", iblock);
+	VDFS4_ERR("(%s) Fail to find matched one with %llu",
+		  get_sid_from_sbi(sbi), iblock);
 	show_all_meta_extents(sbi);
 	return -EINVAL;
 }
+
+#ifdef CONFIG_VDFS4_SQUEEZE
+static int vdfs4_get_block_profiled_file_based(struct inode *inode,
+			pgoff_t page_idx, sector_t *res_block)
+{
+	int ret = 0;
+	struct vdfs4_inode_info *inode_i = VDFS4_I(inode);
+	struct vdfs4_extent_info pext;
+
+	ret = vdfs4_get_iblock_extent(inode, page_idx, &pext, NULL);
+	if (ret)
+		return ret;
+
+	*res_block = pext.first_block + inode_i->fbc->cext_map[page_idx] -
+		pext.iblock;
+	return 0;
+}
+#endif
 
 int vdfs4_get_block_file_based(struct inode *inode, pgoff_t page_idx,
 		sector_t *res_block)
@@ -277,6 +289,12 @@ static int get_block_meta_wrapper(struct inode *inode, pgoff_t page_idx,
 			(pgoff_t)((pgoff_t)VDFS4_I(inode)->fbc->log_chunk_size -
 			(pgoff_t)PAGE_SHIFT)) - 1lu)), res_block);
 		break;
+#ifdef CONFIG_VDFS4_SQUEEZE
+	case VDFS4_FBASED_READ_PROFILED:
+		ret = vdfs4_get_block_profiled_file_based(inode,
+			page_idx, res_block);
+		break;
+#endif
 	default:
 		return -EINVAL;
 	}
@@ -286,18 +304,18 @@ static int get_block_meta_wrapper(struct inode *inode, pgoff_t page_idx,
 
 static void table_end_IO(struct bio *bio)
 {
-	struct bio_vec *bvec = bio->bi_io_vec + bio->bi_vcnt - 1;
+	struct page *page;
+	struct bio_vec *bv;
+	struct bvec_iter_all iter_all;
+	atomic_t *io_error = bio->bi_private;
 
-	do {
-		struct page *page = bvec->bv_page;
+	if (bio->bi_status && io_error)
+		atomic_set(io_error, 1);
 
-		if (--bvec >= bio->bi_io_vec)
-			prefetchw(&bvec->bv_page->flags);
-		if (bio->bi_status)
-			SetPageError(page);
+	bio_for_each_segment_all(bv, bio, iter_all) {
+		page = bv->bv_page;
 		unlock_page(page);
-	} while (bvec >= bio->bi_io_vec);
-
+	}
 	bio_put(bio);
 }
 
@@ -312,7 +330,7 @@ static void table_end_IO(struct bio *bio)
  * @return			Returns 0 on success, errno on failure.
  */
 int vdfs4_table_IO(struct vdfs4_sb_info *sbi, void *buffer,
-		__u64 buffer_size, int rw, sector_t *iblock)
+		__u64 buffer_size, unsigned int bi_opf, sector_t *iblock)
 {
 	struct block_device *bdev = sbi->sb->s_bdev;
 	struct bio *bio;
@@ -324,12 +342,13 @@ int vdfs4_table_IO(struct vdfs4_sb_info *sbi, void *buffer,
 			(__u64)PAGE_SIZE);
 	struct blk_plug plug;
 	struct page *page;
+	atomic_t io_error = ATOMIC_INIT(0);
 
 	blk_start_plug(&plug);
 
 	do {
-		nr_vectr = (pages_count < BIO_MAX_PAGES) ? pages_count :
-				BIO_MAX_PAGES;
+		nr_vectr = (pages_count < BIO_MAX_VECS) ? pages_count :
+				BIO_MAX_VECS;
 
 		ret = vdfs4_get_table_sector(sbi, *iblock, &start_sector);
 		if (ret)
@@ -345,6 +364,7 @@ int vdfs4_table_IO(struct vdfs4_sb_info *sbi, void *buffer,
 		}
 
 		bio->bi_end_io = table_end_IO;
+		bio->bi_private = &io_error;
 
 		do {
 			int size;
@@ -368,7 +388,7 @@ int vdfs4_table_IO(struct vdfs4_sb_info *sbi, void *buffer,
 			pages_count--;
 			submited_pages++;
 		} while (pages_count > 0);
-		bio->bi_opf |= rw;
+		bio->bi_opf = bi_opf;
 		submit_bio(bio);
 
 	} while (pages_count > 0);
@@ -379,10 +399,10 @@ error_exit:
 	for (count = 0; count < submited_pages; count++) {
 		page = vmalloc_to_page((char *)buffer + (count << PAGE_SHIFT));
 		VDFS4_BUG_ON(!page, sbi);
-		wait_on_page_locked(page);
-		if (TestClearPageError(page))
-			ret = -EIO;
+		folio_wait_locked(page_folio(page));
 	}
+	if (atomic_read(&io_error))
+		ret = -EIO;
 
 	if (!ret)
 		*iblock += submited_pages;
@@ -451,7 +471,7 @@ int vdfs4_read_pages(struct block_device *bdev,
 
 	struct blk_plug plug;
 
-	if (pages_count > BIO_MAX_PAGES || pages_count == 0) {
+	if (pages_count > BIO_MAX_VECS || pages_count == 0) {
 		VDFS4_ERR("wrong page_count to read : %d", pages_count);
 		return -EINVAL;
 	}
@@ -489,7 +509,7 @@ again:
 		}
 	}
 	bio->bi_private = &wait;
-	bio->bi_opf |= READ | REQ_META | REQ_META;
+	bio->bi_opf = REQ_OP_READ | REQ_META;
 	submit_bio(bio);
 	blk_finish_plug(&plug);
 
@@ -551,14 +571,14 @@ int vdfs4_read_page(struct block_device *bdev,
 		return -EFAULT;
 	}
 	bio->bi_private = &wait;
-	bio->bi_opf |= READ | REQ_META | REQ_META;
+	bio->bi_opf = REQ_OP_READ | REQ_META;
 	submit_bio(bio);
 	blk_finish_plug(&plug);
 
 	/* Synchronous read operation */
 	wait_for_completion(&wait);
 
-	if (PageError(page))
+	if (!PageUptodate(page))
 		return -EFAULT;
 
 	return 0;
@@ -611,7 +631,7 @@ int vdfs4_write_page(struct vdfs4_sb_info *sbi,
 	/* Initialize the bio */
 	bio->bi_end_io = end_io_write;
 	if ((unsigned) bio_add_page(bio, src_page, len, offset_in_src) < len) {
-		VDFS4_ERR("FAIL to add page to BIO");
+		VDFS4_ERR("(%s) FAIL to add page to BIO", get_sid_from_sbi(sbi));
 		bio_put(bio);
 		blk_finish_plug(&plug);
 		end_page_writeback(src_page);
@@ -620,7 +640,8 @@ int vdfs4_write_page(struct vdfs4_sb_info *sbi,
 	if (is_sync)
 		bio->bi_private = &wait;
 
-	bio->bi_opf |= REQ_PREFLUSH | REQ_FUA | REQ_META | REQ_PRIO;
+	bio->bi_opf = REQ_OP_WRITE | REQ_PREFLUSH | REQ_FUA
+			| REQ_META | REQ_PRIO;
 	submit_bio(bio);
 	blk_finish_plug(&plug);
 	if (is_sync) {
@@ -643,6 +664,7 @@ static int vdfs4_check_and_sign_pages(struct page *page, char *magic,
 		unsigned int magic_len, __u64 version)
 {
 	void *data;
+	struct vdfs4_sb_info *sbi = VDFS4_SB(page->mapping->host->i_sb);
 
 	data = kmap(page);
 	if (!data) {
@@ -650,12 +672,11 @@ static int vdfs4_check_and_sign_pages(struct page *page, char *magic,
 		return -ENOMEM;
 	}
 #ifdef CONFIG_VDFS4_META_SANITY_CHECK
-	if (memcmp(data, magic, magic_len - VERSION_SIZE) !=
-					0) {
-		VDFS4_ERR(" invalide bitmap magic for %s,"
-			" %lu, actual = %s\n", magic,
-			page->mapping->host->i_ino, (char *)data);
-		VDFS4_BUG(VDFS4_SB(page->mapping->host->i_sb));
+	if (memcmp(data, magic, magic_len - VERSION_SIZE) != 0) {
+		VDFS4_ERR("(%s) invalid bitmap magic for %s, %lu, actual = %s\n",
+			  get_sid_from_sbi(sbi),
+			  magic, page->mapping->host->i_ino, (char *)data);
+		VDFS4_BUG(sbi);
 	}
 #endif
 	memcpy((char *)data + magic_len - VERSION_SIZE, &version, VERSION_SIZE);
@@ -669,8 +690,7 @@ static int vdfs4_validate_bitmap(struct page *page, void *buff,
 		unsigned int magic_len)
 {
 	struct vdfs4_sb_info *sbi = VDFS4_SB(page->mapping->host->i_sb);
-	__le64 real_version, version = vdfs4_get_page_version(sbi,
-			page->mapping->host, page->index);
+	__le64 real_version, version;
 #ifdef CONFIG_VDFS4_META_SANITY_CHECK
 	unsigned int crc;
 #endif
@@ -682,25 +702,23 @@ static int vdfs4_validate_bitmap(struct page *page, void *buff,
 	if (magic) {
 		/* if magic is not valid */
 		if (memcmp(buff, magic, magic_len - VERSION_SIZE) != 0) {
-			VDFS4_ERR("read %s bitmap from disk fail: wrong magic"
-					, magic);
+			VDFS4_ERR("(%s) read %s bitmap from disk fail: wrong magic",
+				  get_sid_from_sbi(sbi), magic);
 			ret_val = -EINVAL;
 			destroy_layout(sbi);
 		}
 	}
 
-	real_version = ((((__le64)(p_buff->mount_count)) << 32)
-			| p_buff->sync_count);
+	version = vdfs4_get_page_version(sbi, page->mapping->host, page_folio(page)->index);
+	real_version = VDFS4_BITMAP_VERSION(p_buff);
+
 	if (real_version != version) {
-		VDFS4_ERR("read bitmap %s from disk fail:version mismatch "
-				"iblock:%lu,"
-				"must be :%u.%u, "
-				"readed :%u.%u", magic,
-				page->index,
-				VDFS4_MOUNT_COUNT(version),
-				VDFS4_SYNC_COUNT(version),
-				VDFS4_MOUNT_COUNT(real_version),
-				VDFS4_SYNC_COUNT(real_version));
+		VDFS4_ERR("(%s) read bitmap %s from disk fail:version mismatch iblock:%lu,must be :%u.%u, readed :%u.%u",
+			  get_sid_from_sbi(sbi), magic, page_folio(page)->index,
+			  VDFS4_MOUNT_COUNT(version),
+			  VDFS4_SYNC_COUNT(version),
+			  VDFS4_MOUNT_COUNT(real_version),
+			  VDFS4_SYNC_COUNT(real_version));
 		ret_val = -EINVAL;
 		destroy_layout(sbi);
 	}
@@ -711,21 +729,19 @@ static int vdfs4_validate_bitmap(struct page *page, void *buff,
 	if (memcmp(VDFS4_CRC32_OFFSET((char *)buff, buff_size), &crc,
 				CRC32_SIZE) != 0) {
 		ret_val = -EINVAL;
-		VDFS4_ERR("read bimap %s:%lu from disk fail: CRC mismatch"
-				, magic, page->index);
-		VDFS4_ERR("index:%lu phy addr: 0x%llx", page->index,
-				(unsigned long long int)
-				page_to_phys(page));
+		VDFS4_ERR("(%s) read bimap %s:%lu from disk fail: CRC mismatch",
+			  get_sid_from_sbi(sbi), magic, page_folio(page)->index);
+		VDFS4_ERR("(%s) index:%lu phy addr: 0x%llx",
+			  get_sid_from_sbi(sbi), page_folio(page)->index,
+			  (unsigned long long)page_to_phys(page));
+		destroy_layout(sbi);
+	}
+#endif
 #ifdef VDFS4_DEBUG_DUMP
+	if (ret_val) {
 		mutex_lock(&sbi->dump_meta);
 		VDFS4_MDUMP("", buff, buff_size);
 		mutex_unlock(&sbi->dump_meta);
-#endif
-		vdfs4_record_err_dump_disk(sbi, VDFS4_DEBUG_ERR_BITMAP_VALIDATE,
-				*((unsigned int *)VDFS4_CRC32_OFFSET((char *)buff,
-				buff_size)), crc, "bitmap validate err",
-				(void *)buff, buff_size);
-		destroy_layout(sbi);
 	}
 #endif
 	return ret_val;
@@ -889,8 +905,9 @@ int vdfs4_clear_bits(char *buff, int buff_size, unsigned int offset,
 	unsigned int cur_position = 0;
 	u_int32_t length = 0, i = 0;
 	char *end_buff;
+	int ret = 0;
 
-	/* go through all blcoks */
+	/* go through all blocks */
 	for (cur_blck = start_blck; cur_blck <= end_blck;
 				cur_blck += blck_size) {
 		/* if it first block */
@@ -917,17 +934,17 @@ int vdfs4_clear_bits(char *buff, int buff_size, unsigned int offset,
 			if (!vdfs4_test_and_clear_bit((int)cur_position,
 					(void *)(cur_blck + magic_len))) {
 #ifdef VDFS4_DEBUG_DUMP
-				VDFS4_ERR("bit cleared offset: %u, position: %u",
+				VDFS4_WARNING("bit cleared offset: %u, position: %u",
 					  offset, cur_position);
 				VDFS4_MDUMP("space bitmap:", (void *)(cur_blck),
 					  blck_size);
 #endif
-				return -EFAULT;
+				ret = -EFAULT;
 			}
 			cur_position++;
 		}
 	}
-	return 0;
+	return ret;
 }
 
 /**
@@ -941,10 +958,7 @@ static int vdfs4_init_bitmap_page(struct vdfs4_sb_info *sbi, ino_t ino_n,
 		struct page *page)
 {
 	void *bitmap;
-	struct vdfs4_layout_sb *vdfs4_sb = sbi->raw_superblock;
-
-	__u64 version = ((__u64)le32_to_cpu(vdfs4_sb->exsb.mount_counter) << 32)
-			| sbi->snapshot_info->sync_count;
+	__u64 version = vdfs4_generate_version(sbi);
 
 	if (ino_n == VDFS4_FREE_INODE_BITMAP_INO) {
 		bitmap = kmap_atomic(page);
@@ -963,19 +977,19 @@ static int vdfs4_init_bitmap_page(struct vdfs4_sb_info *sbi, ino_t ino_n,
 
 static void __dump_tagged_pages(struct address_space *mapping, unsigned tag)
 {
-	struct radix_tree_iter iter;
-	void **slot;
+	unsigned long index;
+	void *entry;
 
-	radix_tree_for_each_tagged(slot, &mapping->i_pages, &iter, 0, tag) {
-		struct page *page = *slot;
+	xa_for_each_marked(&mapping->i_pages, index, entry, tag) {
+		struct page *page = entry;
 
 		VDFS4_ERR("mapping %p index %ld page %p",
-		       mapping, iter.index, page);
-		if (page)
-			VDFS4_ERR("page %ld mapping %p index %ld "
-			       "flags %lx refcount %d",
-			       page_to_pfn(page), page->mapping, page->index,
-			       page->flags, page_count(page));
+			  mapping, index, page);
+		if (!xa_is_value(entry) && page)
+			VDFS4_ERR("page %ld mapping %p index %ld flags %lx refcount %d",
+				  page_to_pfn(page), page->mapping,
+				  page_folio(page)->index, page->flags,
+				  page_count(page));
 	}
 }
 
@@ -1035,8 +1049,10 @@ static int get_pages_from_mapping(struct vdfs4_sb_info *sbi,
 					(1 << (sbi->log_blocks_in_page
 					+ sbi->log_blocks_in_leb)))) :
 					(unsigned long)PAGEVEC_SIZE;
-			nr_pages = pagevec_lookup_tag(pvec, *current_mapping,
-				index, PAGECACHE_TAG_DIRTY);
+			pvec->nr = vdfs4_find_get_pages_range_tag(*current_mapping,
+					index, (pgoff_t)-1, PAGECACHE_TAG_DIRTY,
+					size, pvec->pages);
+			nr_pages = pagevec_count(pvec);
 
 			ino = current_mapping[0]->host->i_ino;
 
@@ -1055,8 +1071,9 @@ static int get_pages_from_mapping(struct vdfs4_sb_info *sbi,
 			if (*current_mapping &&
 			    mapping_tagged(*current_mapping,
 				    PAGECACHE_TAG_WRITEBACK)) {
-				VDFS4_ERR("inode #%ld already has writeback",
-					   (*current_mapping)->host->i_ino);
+				VDFS4_ERR("(%s) inode #%ld already has writeback",
+					  get_sid_from_sbi(sbi),
+					  (*current_mapping)->host->i_ino);
 				dump_tagged_pages(*current_mapping,
 						PAGECACHE_TAG_WRITEBACK);
 			}
@@ -1077,38 +1094,37 @@ static int get_pages_from_mapping(struct vdfs4_sb_info *sbi,
 
 static void meta_end_IO(struct bio *bio)
 {
-	struct bio_vec *bvec = bio->bi_io_vec + bio->bi_vcnt - 1;
-	struct vdfs4_sb_info *sbi =
-			bvec->bv_page->mapping->host->i_sb->s_fs_info;
+	struct page *page;
+	struct bio_vec *bv;
+	struct bvec_iter_all iter_all;
+	struct vdfs4_sb_info *sbi = bio->bi_io_vec->bv_page->
+		mapping->host->i_sb->s_fs_info;
 
-	if (bio->bi_opf & WRITE) {
+	if (op_is_write(bio_op(bio))) {
 		VDFS4_BUG_ON(atomic_read(&sbi->meta_bio_count) <= 0, sbi);
 		if (atomic_dec_and_test(&sbi->meta_bio_count))
 			wake_up_all(&sbi->meta_bio_wait);
 	}
 
-	do {
-		struct page *page = bvec->bv_page;
-
-		if (--bvec >= bio->bi_io_vec)
-			prefetchw(&bvec->bv_page->flags);
+	bio_for_each_segment_all(bv, bio, iter_all) {
+		page = bv->bv_page;
+		prefetchw(&page->flags);
 
 		if (bio->bi_status) {
-			SetPageError(page);
 			if (page->mapping)
 				set_bit(AS_EIO, &page->mapping->flags);
 		}
 
-		if (bio->bi_opf & WRITE) {
+		if (op_is_write(bio_op(bio))) {
 			end_page_writeback(page);
 		} else {
 			if (!bio->bi_status)
 				SetPageUptodate(page);
+			else
+				ClearPageUptodate(page);
 			unlock_page(page);
 		}
-
-	} while (bvec >= bio->bi_io_vec);
-
+	}
 	bio_put(bio);
 }
 
@@ -1119,7 +1135,7 @@ static struct bio *allocate_new_request(struct vdfs4_sb_info *sbi, sector_t
 	sector_t start_sector = start_block << (sbi->block_size_shift -
 			SECTOR_SIZE_SHIFT);
 	struct block_device *bdev = sbi->sb->s_bdev;
-	unsigned int bio_size = (size > BIO_MAX_PAGES) ? BIO_MAX_PAGES : size;
+	unsigned int bio_size = (size > BIO_MAX_VECS) ? BIO_MAX_VECS : size;
 
 	bio = __allocate_new_bio(bdev, start_sector, bio_size);
 
@@ -1136,8 +1152,7 @@ static int vdfs4_sign_mapping_pages(struct vdfs4_sb_info *sbi,
 {
 	int ret = 0;
 	struct vdfs4_layout_sb *vdfs4_sb = sbi->raw_superblock;
-	__u64 version = ((__u64)le32_to_cpu(vdfs4_sb->exsb.mount_counter) << 32)
-		| sbi->snapshot_info->sync_count;
+	__u64 version = vdfs4_generate_version(sbi);
 	unsigned int magic_len = 0;
 	struct vdfs4_base_table_record *table;
 
@@ -1168,19 +1183,20 @@ static int vdfs4_sign_mapping_pages(struct vdfs4_sb_info *sbi,
 			unsigned int j;
 
 			if ((pvec->nr - i) < tree->pages_per_node) {
-				VDFS4_ERR("incomplete bnode: %ld %ld %ld",
-						ino, pages[0]->index,
-						pvec->nr - i);
+				VDFS4_ERR("(%s) incomplete bnode: %ld %ld %ld",
+					   get_sid_from_sbi(sbi),
+					   ino, page_folio(pages[0])->index,
+					   pvec->nr - i);
 				ret = -EFAULT;
 				goto ERR_TABLES_LOCK;
 			}
 
 			for (j = 1; j < tree->pages_per_node; j++) {
-				if (pages[j]->index != pages[0]->index + j) {
-					VDFS4_ERR("noncontiguous bnode pages: "
-							"%ld %ld != %ld + %d",
-							ino, pages[j]->index,
-							pages[0]->index, j);
+				if (page_folio(pages[j])->index != page_folio(pages[0])->index + j) {
+					VDFS4_ERR("(%s) noncontiguous bnode pages: %ld %ld != %ld + %d",
+						  get_sid_from_sbi(sbi), ino,
+						  page_folio(pages[j])->index,
+						  page_folio(pages[0])->index, j);
 					ret = -EFAULT;
 					goto ERR_TABLES_LOCK;
 				}
@@ -1190,7 +1206,7 @@ static int vdfs4_sign_mapping_pages(struct vdfs4_sb_info *sbi,
 					tree, version);
 			if (ret)
 				break;
-			table_index = pvec->pages[i]->index
+			table_index = page_folio(pvec->pages[i])->index
 					>> (sbi->log_blocks_in_leb +
 					sbi->block_size_shift - PAGE_SHIFT);
 			table[table_index].mount_count =
@@ -1221,9 +1237,9 @@ static int vdfs4_sign_mapping_pages(struct vdfs4_sb_info *sbi,
 				magic_len, version);
 			if (ret)
 				break;
-			table[pvec->pages[i]->index].mount_count =
+			table[page_folio(pvec->pages[i])->index].mount_count =
 				vdfs4_sb->exsb.mount_counter;
-			table[pvec->pages[i]->index].sync_count =
+			table[page_folio(pvec->pages[i])->index].sync_count =
 					sbi->snapshot_info->sync_count;
 		}
 	}
@@ -1253,6 +1269,7 @@ static int vdfs4_meta_write(struct vdfs4_sb_info *sbi)
 	struct page *page;
 	int ret, ret2;
 	unsigned int i = 0;
+	unsigned int bi_opf = REQ_OP_WRITE | REQ_FUA | REQ_META | REQ_PRIO;
 
 	pagevec_init(&pvec);
 	blk_start_plug(&plug);
@@ -1270,7 +1287,7 @@ static int vdfs4_meta_write(struct vdfs4_sb_info *sbi)
 		page = pvec.pages[i];
 
 		ret = get_block_meta_wrapper(current_mapping->host,
-				page->index, &block, 0, 0);
+				page_folio(page)->index, &block, 0, 0);
 		VDFS4_BUG_ON(ret, sbi);
 
 		lock_page(page);
@@ -1285,7 +1302,7 @@ static int vdfs4_meta_write(struct vdfs4_sb_info *sbi)
 		       !bio_add_page(bio, page, PAGE_SIZE, 0)) {
 			if (bio) {
 				atomic_inc(&sbi->meta_bio_count);
-				bio->bi_opf |= REQ_FUA | REQ_META | REQ_PRIO;
+				bio->bi_opf = bi_opf;
 				submit_bio(bio);
 			}
 			bio = allocate_new_request(sbi, block, pvec.nr - i);
@@ -1298,7 +1315,7 @@ static int vdfs4_meta_write(struct vdfs4_sb_info *sbi)
 
 	if (bio) {
 		atomic_inc(&sbi->meta_bio_count);
-		bio->bi_opf |= REQ_FUA | REQ_META | REQ_PRIO;
+		bio->bi_opf = bi_opf;
 		submit_bio(bio);
 	}
 
@@ -1308,7 +1325,8 @@ static int vdfs4_meta_write(struct vdfs4_sb_info *sbi)
 	while ((current_mapping = vdfs4_next_mapping(sbi, current_mapping))) {
 		ret2 = filemap_fdatawait_range(current_mapping, 0, LLONG_MAX);
 		if (ret2) {
-			vdfs4_fatal_error(sbi,
+			vdfs4_fatal_error(sbi, VDFS4_DEBUG_ERR_META_INODE_WRITE,
+				current_mapping->host->i_ino,
 				"cannot write matadata inode %lu: %d",
 				current_mapping->host->i_ino, ret2);
 			ret = ret2;
@@ -1316,15 +1334,17 @@ static int vdfs4_meta_write(struct vdfs4_sb_info *sbi)
 
 		xa_lock_irq(&current_mapping->i_pages);
 		if (mapping_tagged(current_mapping, PAGECACHE_TAG_DIRTY)) {
-			VDFS4_ERR("inode #%ld has dirty tag set",
-					current_mapping->host->i_ino);
+			VDFS4_ERR("(%s) inode #%ld has dirty tag set",
+				  get_sid_from_sbi(sbi),
+				  current_mapping->host->i_ino);
 			__dump_tagged_pages(current_mapping,
 					    PAGECACHE_TAG_DIRTY);
 			ret = -EFAULT;
 		}
 		if (mapping_tagged(current_mapping, PAGECACHE_TAG_WRITEBACK)) {
-			VDFS4_ERR("inode #%ld has writeback tag set",
-					current_mapping->host->i_ino);
+			VDFS4_ERR("(%s) inode #%ld has writeback tag set",
+				  get_sid_from_sbi(sbi),
+				  current_mapping->host->i_ino);
 			__dump_tagged_pages(current_mapping,
 					    PAGECACHE_TAG_WRITEBACK);
 			ret = -EFAULT;
@@ -1334,7 +1354,7 @@ static int vdfs4_meta_write(struct vdfs4_sb_info *sbi)
 
 	if (atomic_read(&sbi->meta_bio_count)) {
 		/* it must be never happened */
-		VDFS4_ERR("not all bio complited");
+		VDFS4_ERR("(%s) not all bio complited", get_sid_from_sbi(sbi));
 		wait_event_timeout(sbi->meta_bio_wait,
 				!atomic_read(&sbi->meta_bio_count), HZ * 5);
 	}
@@ -1363,18 +1383,19 @@ int vdfs4__read(struct inode *inode, int type, struct page **pages,
 	int ret = 0;
 	sector_t last_block = 0, block;
 	struct block_device *bdev = inode->i_sb->s_bdev;
-	sector_t blocks_num = bdev->bd_inode->i_size >> PAGE_SHIFT;
+	sector_t blocks_num = bdev_nr_bytes(bdev) >> PAGE_SHIFT;
 
 	unsigned int blocks_per_page = (unsigned)(1 << (PAGE_SHIFT -
 			sbi->block_size_shift));
 	unsigned int count;
-	int bio_flags = (type == VDFS4_META_READ) ?
-			READ | REQ_META | REQ_PRIO : READ;
+	int bi_opf = (type == VDFS4_META_READ) ?
+			REQ_OP_READ | REQ_META | REQ_PRIO : REQ_OP_READ;
 
 	blk_start_plug(&plug);
 
 	for (count = 0; count < pages_count; count++) {
 		struct page *page = pages[count];
+		unsigned max_pages_num;
 
 		VDFS4_BUG_ON(!PageLocked(page), sbi);
 
@@ -1383,7 +1404,7 @@ int vdfs4__read(struct inode *inode, int type, struct page **pages,
 			continue;
 		}
 
-		ret = get_block_meta_wrapper(inode, page->index, &block, type,
+		ret = get_block_meta_wrapper(inode, page_folio(page)->index, &block, type,
 				start_block);
 		if (ret || (block == 0)) {
 			ret = (block == 0) ? -EINVAL : ret;
@@ -1393,18 +1414,15 @@ int vdfs4__read(struct inode *inode, int type, struct page **pages,
 		}
 
 		if (last_block + blocks_per_page != block) {
-			if (bio)
-			{
-				bio->bi_opf |= bio_flags;
+			max_pages_num = min_t(unsigned, (pages_count - count),
+					      (blocks_num - block));
+			if (bio) {
+				bio->bi_opf = bi_opf;
 				submit_bio(bio);
 			}
 again:
-			{
-			unsigned max_pages_num = min_t(unsigned,
-					(pages_count - count), (blocks_num - block));
 			bio = allocate_new_request(sbi, block,
 					max_pages_num);
-			}
 			if (!bio) {
 				ret = -EIO;
 				for (; count < pages_count; count++)
@@ -1415,7 +1433,7 @@ again:
 
 		size = bio_add_page(bio, page, PAGE_SIZE, 0);
 		if (size < (int)PAGE_SIZE) {
-			bio->bi_opf |= bio_flags;
+			bio->bi_opf = bi_opf;
 			submit_bio(bio);
 			bio = NULL;
 			goto again;
@@ -1424,19 +1442,19 @@ again:
 	};
 
 exit:
-	if (bio)
-	{
-		bio->bi_opf |= bio_flags;
+	if (bio) {
+		bio->bi_opf = bi_opf;
 		submit_bio(bio);
 	}
 
 	blk_finish_plug(&plug);
 
 	for (count = 0; count < pages_count; count++) {
-		if (!PageUptodate(pages[count]))
-			wait_on_page_locked(pages[count]);
-		if (TestClearPageError(pages[count]))
-			ret = -EIO;
+		if (!PageUptodate(pages[count])) {
+			folio_wait_locked(page_folio(pages[count]));
+			if (!PageUptodate(pages[count]))
+				ret = -EIO;
+		}
 	}
 
 	return ret;
@@ -1445,9 +1463,7 @@ exit:
 int vdfs4_sync_metadata(struct vdfs4_sb_info *sbi)
 {
 	int ret = 0;
-#if (LINUX_VERSION_CODE < KERNEL_VERSION(5,11,0))
 	struct super_block *sb = sbi->sb;
-#endif
 	struct vdfs4_layout_sb *l_sb = sbi->raw_superblock;
 	struct vdfs4_extended_super_block *exsb = &l_sb->exsb;
 	struct vdfs4_snapshot_info *snapshot = sbi->snapshot_info;
@@ -1456,16 +1472,12 @@ int vdfs4_sync_metadata(struct vdfs4_sb_info *sbi)
 		return 0;
 
 	if (sbi->sb->s_flags & MS_RDONLY) {
-		VDFS4_ERR("Can't sync on read-only filesystem");
+		VDFS4_ERR("(%s) Can't sync on read-only filesystem", sb->s_id);
 		return 0;
 	}
 
 	/* Write statistics */
-#if (LINUX_VERSION_CODE < KERNEL_VERSION(5,11,0))
-	if (sb->s_bdev->bd_part) {
-#else
-	{
-#endif
+	if (bdev_is_partition(sb->s_bdev)) {
 		u64 kbytes_written = sbi->kbytes_written;
 
 		kbytes_written += BD_PART_WRITTEN(sbi);
@@ -1479,7 +1491,8 @@ int vdfs4_sync_metadata(struct vdfs4_sb_info *sbi)
 		ret = vdfs4_sync_exsb(sbi, 1);
 		sbi->snapshot_info->use_base_table = 1;
 		if (ret) {
-			vdfs4_fatal_error(sbi, "cannot sync 2nd sb: %d", ret);
+			vdfs4_fatal_error(sbi, VDFS4_DEBUG_ERR_META_EXSB_SYNC,
+					0, "cannot sync 2nd sb: %d", ret);
 			return ret;
 		}
 	}
@@ -1491,8 +1504,8 @@ int vdfs4_sync_metadata(struct vdfs4_sb_info *sbi)
 	vdfs4_update_bitmaps(sbi);
 	ret = vdfs4_update_translation_tables(sbi);
 	if (ret) {
-		vdfs4_fatal_error(sbi,
-				"cannot commit translation tables: %d", ret);
+		vdfs4_fatal_error(sbi, VDFS4_DEBUG_ERR_TRANSTABLE_COMMIT,
+					0, "cannot commit translation tables: %d", ret);
 		return ret;
 	}
 
@@ -1500,7 +1513,8 @@ int vdfs4_sync_metadata(struct vdfs4_sb_info *sbi)
 		ret = vdfs4_sync_exsb(sbi, 0);
 		clear_sbi_flag(sbi, EXSB_DIRTY);
 		if (ret)
-			vdfs4_fatal_error(sbi, "cannot sync 1st sb: %d", ret);
+			vdfs4_fatal_error(sbi, VDFS4_DEBUG_ERR_META_EXSB_SYNC,
+					0, "cannot sync 1st sb: %d", ret);
 	}
 
 	vdfs4_commit_free_space(sbi);
@@ -1520,20 +1534,27 @@ int vdfs4_read_comp_pages(struct inode *inode, pgoff_t index,
 	sector_t page_idx;
 
 	if (type != VDFS4_FBASED_READ_C && type != VDFS4_FBASED_READ_M) {
-		VDFS4_ERR("function can't be used for data type %d", type);
+		VDFS4_ERR("(%s) function can't be used for data type %d",
+			  get_sid_from_inode(inode), type);
 		return -EINVAL;
 	}
-	mapping = inode->i_sb->s_bdev->bd_inode->i_mapping;
+	mapping = inode->i_sb->s_bdev->bd_mapping;
 
 
 	for (count = 0; count < pages_count; count++) {
 		ret = vdfs4_get_block_file_based(inode, index + (pgoff_t)count,
 				&page_idx);
-		if (ret)
+		if (ret) {
+			VDFS4_ERR("(%s) failed get file based block",
+				  get_sid_from_inode(inode));
 			goto exit_alloc_page;
+		}
+
 		page = find_or_create_page(mapping, (pgoff_t)page_idx,
 				GFP_NOFS | __GFP_HIGHMEM);
 		if (!page) {
+			VDFS4_WARNING("(NOMEM)(%s) cannot alloc page for read comp pages",
+				      get_sid_from_inode(inode));
 			ret = -ENOMEM;
 			goto exit_alloc_page;
 		}
@@ -1555,14 +1576,13 @@ int vdfs4_read_comp_pages(struct inode *inode, pgoff_t index,
 	}
 	return ret;
 exit_alloc_page:
-	VDFS4_ERR("Error in allocate page");
 	for (; count > 0; count--) {
 		unlock_page(pages[count - 1]);
 		put_page(pages[count - 1]);
 	}
 	return ret;
 exit_read_data:
-	VDFS4_ERR("Error in exit_read data");
+	VDFS4_ERR("(%s) Error in exit_read data", get_sid_from_inode(inode));
 	release_pages(pages, pages_count);
 	return ret;
 
@@ -1571,6 +1591,7 @@ exit_read_data:
 static int __get_chunk_extent(struct vdfs4_inode_info *inode_i,
 		pgoff_t chunk_idx, struct vdfs4_comp_extent_info *cext)
 {
+	struct inode *inode = &inode_i->vfs_inode;
 	struct vdfs4_comp_extent *raw_extent;
 	struct page *page;
 	void *data;
@@ -1595,25 +1616,16 @@ static int __get_chunk_extent(struct vdfs4_inode_info *inode_i,
 	data = kmap_atomic(page);
 	raw_extent = (void *)((char *)data + pos);
 
-	if (!test_bit(VDFS4_PROFILED_FILE, &inode_i->flags) &&
+	if (!is_vdfs4_inode_flag_set(inode, VDFS4_PROFILED_FILE) &&
 		memcmp(raw_extent->magic, VDFS4_COMPR_EXT_MAGIC,
 				sizeof(raw_extent->magic))) {
-		struct vdfs4_sb_info *sbi = VDFS4_SB(inode_i->vfs_inode.i_sb);
-
-		VDFS4_ERR("Wrong magic in compressed extent: #%ld, "
-				" chunk idx:%lu, ext offset:%lld, addr:0x%lx "
-				" (0x%02X 0x%02X, %s)",
-			   inode_i->vfs_inode.i_ino, chunk_idx,
-			   (long long)extent_offset,
-			   (unsigned long int)(raw_extent->magic),
-			   raw_extent->magic[0], raw_extent->magic[1],
-			   VDFS4_COMPR_EXT_MAGIC);
-#ifdef VDFS4_DEBUG_DUMP
-		mutex_lock(&sbi->dump_meta);
-		VDFS4_MDUMP("", data, PAGE_SIZE);
-		mutex_unlock(&sbi->dump_meta);
-#endif
-		vdfs4_print_volume_verification(sbi);
+		VDFS4_ERR("(%s) Wrong magic in compressed extent: #%ld,  chunk idx:%lu, ext offset:%lld, addr:0x%x  (0x%02X 0x%02X, %s)",
+			  get_sid_from_inode(inode),
+			  inode_i->vfs_inode.i_ino, chunk_idx,
+			  (long long)extent_offset,
+			  (unsigned long)(raw_extent->magic),
+			  raw_extent->magic[0], raw_extent->magic[1],
+			  VDFS4_COMPR_EXT_MAGIC);
 		ret = -EINVAL;
 		goto out_unmap;
 	}
@@ -1627,26 +1639,27 @@ static int __get_chunk_extent(struct vdfs4_inode_info *inode_i,
 			>> PAGE_SHIFT;
 	cext->blocks_n = (int)(last_block - cext->start_block);
 #ifdef CONFIG_VDFS4_SQUEEZE
-	cext->profiled_prio =  le16_to_cpu(raw_extent->profiled_prio);
+	cext->block_index = le16_to_cpu(raw_extent->block_index);
 #endif
 out_unmap:
 	if (!ret && (cext->len_bytes < 0 || cext->offset < 0)) {
-		struct vdfs4_sb_info *sbi = VDFS4_SB(inode_i->vfs_inode.i_sb);
-
-		VDFS4_ERR("Invalid compressed extent: #%ld, chunk idx:%lu, "
-			  "ext offset:%lld, cext len:%d, cext offset:%d",
-			   inode_i->vfs_inode.i_ino, chunk_idx,
-			   (long long)extent_offset, cext->len_bytes, cext->offset);
-#ifdef VDFS4_DEBUG_DUMP
-		mutex_lock(&sbi->dump_meta);
-		VDFS4_MDUMP("", data, PAGE_SIZE);
-		mutex_unlock(&sbi->dump_meta);
-#endif
-		vdfs4_print_volume_verification(sbi);
+		VDFS4_ERR("(%s) Invalid compressed extent: #%ld, chunk idx:%lu, ext offset:%lld, cext len:%d, cext offset:%d",
+			  get_sid_from_inode(inode),
+			  inode_i->vfs_inode.i_ino, chunk_idx,
+			  (long long)extent_offset,
+			  cext->len_bytes, cext->offset);
 		ret = -EINVAL;
 	}
 	kunmap_atomic(data);
 	if (ret) {
+#ifdef VDFS4_DEBUG_DUMP
+		data = kmap(page);
+		mutex_lock(&VDFS4_SB(inode->i_sb)->dump_meta);
+		VDFS4_MDUMP("", data, PAGE_SIZE);
+		mutex_unlock(&VDFS4_SB(inode->i_sb)->dump_meta);
+		kunmap(page);
+#endif
+		vdfs4_print_volume_verification(VDFS4_SB(inode->i_sb));
 		lock_page(page);
 		ClearPageChecked(page);
 		unlock_page(page);
@@ -1681,6 +1694,9 @@ static inline enum hw_iovec_comp_type convert_hw_comptype(enum compr_type type)
 		/* Not defined */
 		break;
 	case VDFS4_COMPR_LZMA:
+		/* Not defined */
+		break;
+	case VDFS4_COMPR_ZSTD:
 		/* Not defined */
 		break;
 	default:
@@ -1718,7 +1734,7 @@ static inline int is_hw_compr_supported(struct vdfs4_inode_info *inode_i,
 
 void *vdfs_get_hwdec_fn(struct vdfs4_inode_info *inode_i)
 {
-	const struct hw_capability hw_cap = get_hw_capability();
+	const struct hw_capability hw_cap = __get_hw_capability();
 
 	if (inode_i->vfs_inode.i_sb->s_bdev->bd_disk->fops->hw_decompress_vec
 		&& is_hw_compr_supported(inode_i, &hw_cap))
@@ -1789,12 +1805,14 @@ static int __find_get_pages(struct inode *inode, pgoff_t index,
 
 	for (i = 0; i < (int)pages_count; i++) {
 		pages[i] = find_or_create_page(inode->i_mapping,
-				index + (pgoff_t)i, GFP_NOFS);
+				index + (pgoff_t)i, GFP_NOFS | __GFP_HIGHMEM);
 		if (!pages[i]) {
 			while (--i >= 0) {
 				unlock_page(pages[i]);
 				put_page(pages[i]);
 			}
+			VDFS4_WARNING("(NOMEM)(%s) cannot alloc page for find pages\n",
+				      get_sid_from_inode(inode));
 			return -ENOMEM;
 		}
 	}
@@ -1808,7 +1826,7 @@ static int vdfs4_hw2_prep_req(struct inode *inode,
 {
 	int ret = 0;
 	struct vdfs4_inode_info *inode_i = VDFS4_I(inode);
-	const struct hw_capability hw_cap = get_hw_capability();
+	const struct hw_capability hw_cap = __get_hw_capability();
 	int compr = !(ext->flags & VDFS4_CHUNK_FLAG_UNCOMPR);
 	int auth = is_vdfs4_inode_flag_set(inode, VDFS4_AUTH_FILE) &&
 			is_sbi_flag_set(VDFS4_SB(inode->i_sb), VOLUME_AUTH);
@@ -1855,14 +1873,14 @@ static inline void vdfs4_hw2_free_req(struct req_hw *req)
 
 int vdfs4_auth_decompress_hw2(struct inode *inode, struct page *page)
 {
-	int ret = 0, i;
+	int ret = 0, decomp_idx = -1, i;
 	struct vdfs4_comp_extent_info cext;
 	struct vdfs4_inode_info *inode_i = VDFS4_I(inode);
-	int comp_extent_idx = (int)(page->index >> (inode_i->fbc->log_chunk_size
+	int comp_extent_idx = (int)(page_folio(page)->index >> (inode_i->fbc->log_chunk_size
 				- PAGE_SHIFT));
 	struct page **dst_pages = NULL;
 	int pages_count = vdfs4_chunk_page_count(inode, comp_extent_idx);
-	pgoff_t index = page->index & ~((1 << (inode_i->fbc->log_chunk_size -
+	pgoff_t index = page_folio(page)->index & ~((1 << (inode_i->fbc->log_chunk_size -
 					PAGE_SHIFT)) - 1);
 	struct req_hw req_hw = {0};
 	int auth = is_vdfs4_inode_flag_set(inode, VDFS4_AUTH_FILE) &&
@@ -1895,6 +1913,9 @@ int vdfs4_auth_decompress_hw2(struct inode *inode, struct page *page)
 		goto exit;
 	}
 
+	/* start trace decomp */
+	decomp_idx = trace_decomp_start(inode, TRACE_HW_DECOMP);
+
 	ret = hw2_unpack_chunk(inode, &cext, dst_pages, pages_count, &req_hw);
 
 	if (ret < 0)
@@ -1919,6 +1940,13 @@ exit_unlock:
 	}
 	kfree(dst_pages);
 	vdfs4_hw2_free_req(&req_hw);
+
+	/* finish trace decomp */
+	trace_decomp_finish(decomp_idx, inode,
+			comp_extent_idx,
+			cext.len_bytes, TRACE_HW_DECOMP, ret,
+			cext.flags & VDFS4_CHUNK_FLAG_UNCOMPR);
+
 exit:
 	VT_DECOMP_FINISH(vt_data, vdfs_trace_decomp_hw, inode,
 			 (cext.start_block << PAGE_SHIFT) + cext.offset,
@@ -1931,6 +1959,73 @@ exit:
 #define COMPR_TABLE_EXTENTS_PER_PAGE (PAGE_SIZE \
 		/ sizeof(struct vdfs4_comp_extent))
 
+#ifdef CONFIG_VDFS4_SQUEEZE
+int vdfs4_read_chunk(struct page *page, struct page **chunk_pages,
+		struct vdfs4_comp_extent_info *cext, int pages_count)
+{
+	struct inode *inode = page->mapping->host;
+	struct vdfs4_inode_info *inode_i = VDFS4_I(inode);
+	int ret = 0, i, type = VDFS4_FBASED_READ_PROFILED;	/* chunk is UNCOMPR always */
+	struct address_space *mapping = inode->i_mapping;
+	unsigned int pre_block, cur_block, last_block = inode_i->fbc->comp_extents_n - 1;
+	unsigned int blocks_n;
+
+	/* Fill comp_extent_info from pre-loaded cext_map/etc data */
+	cext->start_block = inode_i->fbc->cext_map[page_folio(page)->index];
+	cext->block_index = inode_i->fbc->cext_etc[page_folio(page)->index] & 0x80000000 ?
+		0x5458 : cext->start_block;
+	cext->offset = 0;
+	cext->len_bytes = inode_i->fbc->cext_etc[page_folio(page)->index] & 0xFFFF;
+	cext->flags = VDFS4_CHUNK_FLAG_UNCOMPR;
+
+	cur_block = inode_i->fbc->cext_map[page_folio(page)->index];
+
+	if (inode_i->fbc->cext_etc[page_folio(page)->index] & 0x80000000)	/* in XT : non reordered chunk */
+		pages_count = 32;
+
+	pre_block = (cur_block / pages_count) * pages_count;
+
+	/* fit block count to end of file */
+	if (pre_block + pages_count > last_block)
+		blocks_n = last_block - pre_block + 1;
+	else
+		blocks_n = pages_count;
+
+	for (i = 0; i < blocks_n; i++) {
+		chunk_pages[i] = find_or_create_page(mapping,
+				inode_i->fbc->cext_rmap[pre_block + i],
+				GFP_NOFS | __GFP_HIGHMEM);
+
+		if (!chunk_pages[i]) {
+			ret = -ENOMEM;
+			VDFS4_WARNING("(NOMEM)(%s) cannot alloc page for read chunk\n",
+				      get_sid_from_inode(inode));
+			goto exit;
+		}
+		if (!PageChecked(chunk_pages[i]))
+			ClearPageUptodate(chunk_pages[i]);
+	}
+
+	ret = vdfs4__read(inode, type, chunk_pages, blocks_n, pre_block);
+
+exit:
+	for (i = 0; i < blocks_n; i++) {
+		if (chunk_pages[i]) {
+			lock_page(chunk_pages[i]);
+			if (ret) {
+				ClearPageUptodate(chunk_pages[i]);
+				ClearPageChecked(chunk_pages[i]);
+				put_page(chunk_pages[i]);
+			} else {
+				SetPageChecked(chunk_pages[i]);
+			}
+			unlock_page(chunk_pages[i]);
+		}
+	}
+
+	return ret;
+}
+#else
 /* just read a chunk from disk
  * the function returns uptodated pages*/
 int vdfs4_read_chunk(struct page *page, struct page **chunk_pages,
@@ -1938,15 +2033,15 @@ int vdfs4_read_chunk(struct page *page, struct page **chunk_pages,
 {
 	struct inode *inode = page->mapping->host;
 	struct vdfs4_inode_info *inode_i = VDFS4_I(inode);
-	int comp_extent_idx = (int)(page->index >>
+	int comp_extent_idx = (int)(page_folio(page)->index >>
 			(inode_i->fbc->log_chunk_size - PAGE_SHIFT));
-	pgoff_t index = page->index & ~((1lu << (inode_i->fbc->log_chunk_size -
+	pgoff_t index = page_folio(page)->index & ~((1lu << (inode_i->fbc->log_chunk_size -
 					(unsigned long)PAGE_SHIFT)) - 1lu);
 	sector_t page_idx = 0;
 	int ret = 0, count, type = VDFS4_FBASED_READ_C;
 	/* block device inode i_mapping is used to store compressed pages */
 	struct address_space *mapping =
-		inode->i_sb->s_bdev->bd_inode->i_mapping;
+		inode->i_sb->s_bdev->bd_mapping;
 	sector_t start_block = 0;
 
 	ret = __get_chunk_extent(inode_i, comp_extent_idx, cext);
@@ -1976,10 +2071,51 @@ int vdfs4_read_chunk(struct page *page, struct page **chunk_pages,
 				goto exit;
 		}
 
-		chunk_pages[count] = find_or_create_page(mapping,
-				(pgoff_t)page_idx, GFP_NOFS | __GFP_HIGHMEM);
+		if (mapping == inode->i_mapping &&
+				(pgoff_t)page_idx == page_folio(page)->index) {
+			/*
+			 * This is the page the VFS handed us; our caller
+			 * already unlocked it before calling us, so it's
+			 * known safe to wait for.
+			 */
+			chunk_pages[count] = find_or_create_page(mapping,
+					(pgoff_t)page_idx,
+					GFP_NOFS | __GFP_HIGHMEM);
+		} else {
+			/*
+			 * Other pages of this chunk's mapping might be later
+			 * folios in an outer readahead batch that the VFS
+			 * has already locked and is waiting on us to get back
+			 * to - grab_cache_page_nowait() is documented safe to
+			 * call while holding another page's lock. Fall back
+			 * to a scratch page if the real slot isn't
+			 * immediately available; we just don't get to cache
+			 * that one this time around.
+			 */
+			chunk_pages[count] = grab_cache_page_nowait(mapping,
+					(pgoff_t)page_idx);
+			if (!chunk_pages[count]) {
+				chunk_pages[count] = alloc_page(
+						GFP_NOFS | __GFP_HIGHMEM);
+				if (chunk_pages[count]) {
+					/*
+					 * vdfs4__read() looks at
+					 * page_folio(page)->index to figure
+					 * out which block to read into this
+					 * slot - a freshly alloc_page()'d page
+					 * has no defined index, so it must be
+					 * set explicitly here.
+					 */
+					page_folio(chunk_pages[count])->index =
+							(pgoff_t)page_idx;
+					lock_page(chunk_pages[count]);
+				}
+			}
+		}
 		if (!chunk_pages[count]) {
 			ret = -ENOMEM;
+			VDFS4_WARNING("(NOMEM)(%s) cannot alloc page for read chunk\n",
+				      get_sid_from_inode(inode));
 			goto exit;
 		}
 		if (!PageChecked(chunk_pages[count]))
@@ -2005,83 +2141,257 @@ exit:
 
 	return ret;
 }
+#endif
+
+#ifdef CONFIG_VDFS4_SW_DECOMP_VM_REUSE
+#define VM_REUSE_MAX_VMAP_COUNT (8)
+#define VM_REUSE_MAX_VMAP_PAGES (VDFS4_HW_COMPR_PAGE_PER_CHUNK)
+#define VM_REUSE_MAX_VMAP_SIZE (VM_REUSE_MAX_VMAP_PAGES << PAGE_SHIFT)
+#define VM_REUSE_BUFFER_COUNT (VM_REUSE_MAX_VMAP_COUNT * 2) /* src & dest */
+static struct vm_struct *sw_decomp_vm;
+static struct semaphore sw_decomp_vm_lock = __SEMAPHORE_INITIALIZER(
+			sw_decomp_vm_lock, VM_REUSE_MAX_VMAP_COUNT);
+static DECLARE_BITMAP(sw_decomp_vm_bitmap, VM_REUSE_BUFFER_COUNT);
+static DEFINE_SPINLOCK(sw_decomp_vm_bitmap_lock);
+
+int vdfs4_sw_decomp_vm_init(void)
+{
+	int ret = 0;
+	unsigned long size;
+
+	size = VM_REUSE_MAX_VMAP_SIZE * VM_REUSE_BUFFER_COUNT;
+
+	sw_decomp_vm = get_vm_area_caller(size, VM_MAP,
+					  __builtin_return_address(0));
+	if (!sw_decomp_vm) {
+		VDFS4_ERR("Can not allocate vmalloc area(%lubyte)\n", size);
+		return -ENOMEM;
+	}
+
+	return ret;
+}
+
+void vdfs4_sw_decomp_vm_destroy(void)
+{
+	if (!sw_decomp_vm)
+		return;
+
+	vunmap(sw_decomp_vm->addr);
+}
+
+static void vdfs4_sw_decomp_vm_get(void)
+{
+	down(&sw_decomp_vm_lock);
+}
+
+static void vdfs4_sw_decomp_vm_put(void)
+{
+	up(&sw_decomp_vm_lock);
+}
+
+static void *vdfs4_sw_decomp_vm_map(struct page **pages, unsigned int count,
+				    int node, pgprot_t prot)
+{
+	int ret;
+	unsigned long idx, offset;
+
+	if (count > VM_REUSE_MAX_VMAP_PAGES)
+		return vdfs4_vm_map_ram(pages, count, -1, PAGE_KERNEL);
+
+	spin_lock(&sw_decomp_vm_bitmap_lock);
+	idx = find_first_zero_bit(sw_decomp_vm_bitmap,
+				  VM_REUSE_BUFFER_COUNT);
+	if (idx == VM_REUSE_BUFFER_COUNT) {
+		spin_unlock(&sw_decomp_vm_bitmap_lock);
+		VDFS4_ERR("cannot alloc pre allocated vmap. It's strange");
+		return NULL;
+	}
+	set_bit(idx, sw_decomp_vm_bitmap);
+	spin_unlock(&sw_decomp_vm_bitmap_lock);
+
+	offset = VM_REUSE_MAX_VMAP_SIZE * idx;
+
+	ret = map_vm_partial_area(sw_decomp_vm, prot, pages, offset,
+				  (unsigned long)count << PAGE_SHIFT);
+	if (ret) {
+		VDFS4_ERR("failed to partial vm map page(ret:%d)", ret);
+		return NULL;
+	}
+
+	return sw_decomp_vm->addr + offset;
+}
+
+static void vdfs4_sw_decomp_vm_unmap(const void *mem, unsigned int count)
+{
+	unsigned long idx;
+
+	if (count > VM_REUSE_MAX_VMAP_PAGES)
+		return vm_unmap_ram(mem, count);
+
+	unmap_kernel_range((unsigned long)mem,
+			   (unsigned long)count << PAGE_SHIFT);
+
+	idx = ((unsigned long)mem - (unsigned long)sw_decomp_vm->addr) /
+		VM_REUSE_MAX_VMAP_SIZE;
+
+	spin_lock(&sw_decomp_vm_bitmap_lock);
+	clear_bit(idx, sw_decomp_vm_bitmap);
+	spin_unlock(&sw_decomp_vm_bitmap_lock);
+}
+#else
+int vdfs4_sw_decomp_vm_init(void) { return 0; }
+void vdfs4_sw_decomp_vm_destroy(void) {}
+static inline void vdfs4_sw_decomp_vm_get(void) {}
+static inline void vdfs4_sw_decomp_vm_put(void) {}
+static inline void *vdfs4_sw_decomp_vm_map(struct page **pages,
+				   unsigned int count, int node, pgprot_t prot)
+{
+	return vdfs4_vm_map_ram(pages, count, -1, PAGE_KERNEL);
+}
+
+static inline void vdfs4_sw_decomp_vm_unmap(const void *mem, unsigned int count)
+{
+	return vm_unmap_ram(mem, count);
+}
+#endif
+
+/*
+ * Release one slot of the unpacked_pages[]/unpacked_scratch[] arrays built
+ * by vdfs4_auth_decompress_sw() below. "Scratch" slots are plain alloc_page()
+ * pages that never went into the page cache (see the comment in the
+ * allocation loop), so they just need a put_page(); real page-cache slots
+ * need the usual Uptodate/unlock/put sequence.
+ */
+void vdfs4_release_unpacked_page(struct page *page, bool is_scratch,
+		bool mark_uptodate)
+{
+	if (is_scratch) {
+		put_page(page);
+		return;
+	}
+	if (mark_uptodate) {
+		SetPageUptodate(page);
+		mark_page_accessed(page);
+	}
+	unlock_page(page);
+	put_page(page);
+}
 
 int vdfs4_auth_decompress_sw(struct inode *inode, struct page **chunk_pages,
 		pgoff_t index, struct vdfs4_comp_extent_info *cext,
 		struct page *page)
 {
 	struct page **unpacked_pages = NULL;
+	bool *unpacked_scratch = NULL;
 	struct vdfs4_inode_info *inode_i = VDFS4_I(inode);
 	void *src = NULL, *dst = NULL;
 	int ret = 0;
 	unsigned int i;
 	int comp_extent_idx = (int)(index >> (inode_i->fbc->log_chunk_size -
 			PAGE_SHIFT));
-	unsigned int pages_count = vdfs4_chunk_page_count(inode, comp_extent_idx);
+	unsigned int pages_count = vdfs4_chunk_page_count(inode,
+							  comp_extent_idx);
 
 	if (!inode_i->fbc->hash_fn && (cext->flags & VDFS4_CHUNK_FLAG_UNCOMPR))
 		/* nothing to do: non-auth, non-compressed chunk */
 		return 0;
 
-#if (LINUX_VERSION_CODE >= KERNEL_VERSION(5,8,0))
-	src = vdfs4_vm_map_ram(chunk_pages, (unsigned)cext->blocks_n, -1);
-#else
-	src = vdfs4_vm_map_ram(chunk_pages, (unsigned)cext->blocks_n, -1,
-			PAGE_KERNEL);
-#endif
-	if (!src)
-		return -ENOMEM;
+	/* prepare output pages if chunk is compressed */
+	if (!(cext->flags & VDFS4_CHUNK_FLAG_UNCOMPR)) {
+		unpacked_pages = kcalloc(pages_count, sizeof(struct page *),
+					 GFP_NOFS);
+		unpacked_scratch = kcalloc(pages_count, sizeof(bool),
+					 GFP_NOFS);
+		if (!unpacked_pages || !unpacked_scratch) {
+			kfree(unpacked_pages);
+			kfree(unpacked_scratch);
+			return -ENOMEM;
+		}
+
+		for (i = 0; i < pages_count; i++) {
+			if (index + (pgoff_t)i == page_folio(page)->index) {
+				/*
+				 * This is the page the VFS handed us; our
+				 * caller already unlocked it before calling
+				 * us, so it's known safe to wait for.
+				 */
+				unpacked_pages[i] = find_or_create_page(
+						inode->i_mapping,
+						index + (pgoff_t)i,
+						GFP_NOFS | __GFP_HIGHMEM);
+			} else {
+				/*
+				 * The other pages making up this compression
+				 * chunk might be later folios in an outer
+				 * readahead batch that the VFS has already
+				 * locked and is waiting on us to get back to
+				 * - grab_cache_page_nowait() is documented
+				 * safe to call while holding another page's
+				 * lock. If we can't get the real page-cache
+				 * slot immediately, decompress into a scratch
+				 * page instead; we just don't get to cache
+				 * that slot's result this time around.
+				 */
+				unpacked_pages[i] = grab_cache_page_nowait(
+						inode->i_mapping,
+						index + (pgoff_t)i);
+				if (!unpacked_pages[i]) {
+					unpacked_pages[i] = alloc_page(
+						GFP_NOFS | __GFP_HIGHMEM);
+					unpacked_scratch[i] = true;
+				}
+			}
+			if (!unpacked_pages[i]) {
+				while (i-- > 0)
+					vdfs4_release_unpacked_page(
+						unpacked_pages[i],
+						unpacked_scratch[i], false);
+				ret = -ENOMEM;
+				VDFS4_WARNING("(NOMEM)(%s) cannot alloc page for decomp sw\n",
+					      get_sid_from_inode(inode));
+				goto exit_alloc_pages;
+			}
+		}
+
+		/* Somebody already read it for us */
+		if (PageUptodate(page)) {
+			for (i = 0; i < pages_count; i++)
+				vdfs4_release_unpacked_page(unpacked_pages[i],
+						unpacked_scratch[i], false);
+			ret = 0;
+			goto exit_alloc_pages;
+		}
+	}
+
+	vdfs4_sw_decomp_vm_get();
+
+	src = vdfs4_sw_decomp_vm_map(chunk_pages, (unsigned int)cext->blocks_n,
+				     -1, PAGE_KERNEL);
+	if (!src) {
+		ret = -ENOMEM;
+		goto exit_put_pages;
+	}
 
 	/* if we have the hash_fn then we must do authentication */
 	if (inode_i->fbc->hash_fn) {
 		ret = vdfs4_check_hash_chunk(inode_i,
 			(char *)src + cext->offset, (size_t)cext->len_bytes,
 			comp_extent_idx);
-		if (ret)
-			goto exit;
+		if (ret) {
+			vdfs4_print_pages_phy_addr(chunk_pages, cext->blocks_n);
+			goto exit_vm_unmap;
+		}
 	}
 
 	if (cext->flags & VDFS4_CHUNK_FLAG_UNCOMPR)
-		goto exit_uncompressed;
+		goto exit_vm_unmap;
 
-	unpacked_pages = kzalloc(pages_count * sizeof(struct page *), GFP_NOFS);
-	if (!unpacked_pages) {
-		ret = -ENOMEM;
-		goto exit;
-	}
-
-	for (i = 0; i < pages_count; i++) {
-		unpacked_pages[i] = find_or_create_page(inode->i_mapping,
-				index + (pgoff_t)i, GFP_NOFS);
-		if (!unpacked_pages[i]) {
-			while (i-- > 0) {
-				unlock_page(unpacked_pages[i]);
-				put_page(unpacked_pages[i]);
-			}
-
-			ret = -ENOMEM;
-			goto exit_alloc_pages;
-		}
-	}
-	/* Somebody already read it for us */
-	if (PageUptodate(page)) {
-		for (i = 0; i < pages_count; i++) {
-			unlock_page(unpacked_pages[i]);
-			put_page(unpacked_pages[i]);
-		}
-		ret = 0;
-		goto exit_alloc_pages;
-	}
-
-#if (LINUX_VERSION_CODE >= KERNEL_VERSION(5,8,0))
-	dst = vdfs4_vm_map_ram(unpacked_pages, pages_count, -1);
-#else
-	dst = vdfs4_vm_map_ram(unpacked_pages, pages_count, -1, PAGE_KERNEL);
-#endif
+	dst = vdfs4_sw_decomp_vm_map(unpacked_pages, pages_count, -1, PAGE_KERNEL);
 	if (!dst) {
 		ret = -ENOMEM;
-		VDFS4_ERR("cannot allocate memory for file-based decom");
-		goto exit_free_pages;
+		VDFS4_ERR("(%s) cannot allocate memory for file-based decom",
+			  get_sid_from_inode(inode));
+		goto exit_vm_unmap;
 	}
 
 	ret = inode_i->fbc->decomp_fn(src,
@@ -2089,27 +2399,26 @@ int vdfs4_auth_decompress_sw(struct inode *inode, struct page **chunk_pages,
 			(size_t)cext->len_bytes,
 			(size_t)(pages_count << PAGE_SHIFT));
 #ifdef VDFS4_DEBUG_DUMP
-	if (ret)
+	if (ret) {
 		/* dump file based decompression error */
+		vdfs4_print_pages_phy_addr(chunk_pages, cext->blocks_n);
 		vdfs4_dump_fbc_error(inode_i, src, cext);
-#endif
-exit_free_pages:
-	for (i = 0; i < pages_count; i++) {
-		if (!ret) {
-			SetPageUptodate(unpacked_pages[i]);
-			mark_page_accessed(unpacked_pages[i]);
-		}
-		unlock_page(unpacked_pages[i]);
-		put_page(unpacked_pages[i]);
 	}
+#endif
+exit_vm_unmap:
+	if (dst)
+		vdfs4_sw_decomp_vm_unmap(dst, pages_count);
+	if (src)
+		vdfs4_sw_decomp_vm_unmap(src, cext->blocks_n);
+exit_put_pages:
+	vdfs4_sw_decomp_vm_put();
+
+	for (i = 0; unpacked_pages && i < pages_count; i++)
+		vdfs4_release_unpacked_page(unpacked_pages[i],
+				unpacked_scratch[i], !ret);
 exit_alloc_pages:
 	kfree(unpacked_pages);
-exit:
-	if (dst)
-		vm_unmap_ram(dst, pages_count);
-exit_uncompressed:
-	if (src)
-		vm_unmap_ram(src, cext->blocks_n);
+	kfree(unpacked_scratch);
 
 	return ret;
 }
@@ -2142,6 +2451,8 @@ int vdfs4_read_or_create_pages(struct inode *inode, pgoff_t index,
 				GFP_NOFS | __GFP_HIGHMEM);
 		if (!page) {
 			ret = -ENOMEM;
+			VDFS4_WARNING("(NOMEM)(%s) cannot alloc page for read or create\n",
+				      get_sid_from_sbi(sbi));
 			goto exit_alloc_page;
 		}
 		pages[count] = page;
@@ -2185,37 +2496,41 @@ do_reread:
 
 	ret = (validate_err) ? -EINVAL : 0;
 
-	if (ret && (reread_count < VDFS4_META_REREAD)) {
-		reread_count++;
-		VDFS4_ERR("do re-read bitmap %d", reread_count);
-		for (count = 0; count < (int)pages_count; count++)
-			lock_page(pages[count]);
-		goto do_reread;
+	if (ret) {
+		if (reread_count < VDFS4_META_REREAD) {
+			reread_count++;
+			VDFS4_ERR("(%s) do reread bitmap (try %d/%d)\n",
+				  get_sid_from_sbi(sbi), reread_count, VDFS4_META_REREAD);
+			for (count = 0; count < (int)pages_count; count++)
+				lock_page(pages[count]);
+			goto do_reread;
+		} else if (is_sbi_flag_set(sbi, IS_MOUNT_FINISHED)) {
+			vdfs4_fatal_error(sbi, VDFS4_DEBUG_ERR_BITMAP_VALIDATE,
+					  0, "bitmap validate FAIL");
+		}
+		goto exit_validate_page;
 	}
 
-	if (ret && (is_sbi_flag_set(sbi, IS_MOUNT_FINISHED)))
-			vdfs4_fatal_error(sbi, "bitmap validate FAIL");
-
-	if (ret)
-		goto exit_validate_page;
-
+	if (reread_count)
+		VDFS4_ERR("(%s) succeeded reading of bitmap data with retry (try %d/%d)\n",
+			  get_sid_from_sbi(sbi), reread_count, VDFS4_META_REREAD);
 	return ret;
+
 exit_alloc_page:
-	VDFS4_ERR("Error in allocate page");
 	for (; count > 0; count--) {
 		unlock_page(pages[count - 1]);
 		put_page(pages[count - 1]);
 	}
 	return ret;
 exit_alloc_locked_page:
-	VDFS4_ERR("Error in init bitmap page");
+	VDFS4_ERR("(%s) Error in init bitmap page", get_sid_from_sbi(sbi));
 	for (; count >= 0; count--) {
 		unlock_page(pages[count]);
 		put_page(pages[count]);
 	}
 	return ret;
 exit_validate_page:
-	VDFS4_ERR("Error in exit_validate_page");
+	VDFS4_ERR("(%s) Error in exit_validate_page", get_sid_from_sbi(sbi));
 exit_vdfs4_meta_read:
 	release_pages(pages, (int)pages_count);
 	return ret;
@@ -2235,21 +2550,21 @@ struct page *vdfs4_read_or_create_page(struct inode *inode, pgoff_t index,
 	return pages[0];
 }
 
-struct bio *vdfs4_mpage_bio_submit(int rw, struct bio *bio)
+struct bio *vdfs4_mpage_bio_submit(unsigned int bi_opf, struct bio *bio)
 {
 	bio->bi_end_io = end_io_write;
-	bio->bi_opf |= rw;
+	bio->bi_opf = bi_opf;
 	submit_bio(bio);
 	return NULL;
 }
 
-int vdfs4_mpage_writepage(struct page *page,
+int vdfs4_mpage_writepage(struct folio *folio,
 		struct writeback_control *wbc, void *data)
 {
 	struct vdfs4_mpage_data *mpd = data;
 	struct bio *bio = mpd->bio;
-	struct address_space *mapping = page->mapping;
-	struct inode *inode = page->mapping->host;
+	struct address_space *mapping = folio->mapping;
+	struct inode *inode = folio->mapping->host;
 	struct vdfs4_sb_info *sbi = VDFS4_SB(inode->i_sb);
 	struct block_device *bdev = sbi->sb->s_bdev;
 	sector_t offset_alloc_hint = 0;
@@ -2263,12 +2578,13 @@ int vdfs4_mpage_writepage(struct page *page,
 	struct vdfs4_inode_info *inode_info = VDFS4_I(inode);
 	struct buffer_head *bh;
 	loff_t i_size = i_size_read(inode);
+	bool need_invalidate = false;
 
 	memset(&extent, 0x0, sizeof(extent));
-	block_in_file = (sector_t)page->index << (PAGE_SHIFT - blkbits);
+	block_in_file = (sector_t)folio->index << (PAGE_SHIFT - blkbits);
 	blocksize = (unsigned int)(1 << inode->i_blkbits);
-	if (page_has_buffers(page)) {
-		bh = page_buffers(page);
+	if (folio_buffers(folio)) {
+		bh = folio_buffers(folio);
 		VDFS4_BUG_ON(buffer_locked(bh), sbi);
 		mutex_lock(&inode_info->truncate_mutex);
 		if (buffer_mapped(bh)) {
@@ -2285,7 +2601,7 @@ int vdfs4_mpage_writepage(struct page *page,
 					if (err) {
 						mutex_unlock(&inode_info->
 								truncate_mutex);
-						unlock_page(page);
+						folio_unlock(folio);
 						goto out;
 					}
 				} else {
@@ -2318,10 +2634,10 @@ int vdfs4_mpage_writepage(struct page *page,
 		/*
 		* The page has no buffers: map it to disk
 		*/
-		VDFS4_BUG_ON(!PageUptodate(page), sbi);
+		VDFS4_BUG_ON(!folio_test_uptodate(folio), sbi);
 
-		create_empty_buffers(page, blocksize, 0);
-		bh = page_buffers(page);
+		create_empty_buffers(folio, blocksize, 0);
+		bh = folio_buffers(folio);
 
 		bh->b_state = 0;
 		bh->b_size = (size_t)(1lu << blkbits);
@@ -2329,12 +2645,11 @@ int vdfs4_mpage_writepage(struct page *page,
 			goto confused;
 		if (buffer_new(bh))
 			clean_bdev_bh_alias(bh);
-
 	}
 
 	boundary_block = bh->b_blocknr;
 	end_index = (unsigned long int)(i_size >> PAGE_SHIFT);
-	if (page->index >= end_index) {
+	if (folio->index >= end_index) {
 		/*
 		 * The page straddles i_size.  It must be zeroed out on each
 		 * and every writepage invocation because it may be mmapped.
@@ -2345,16 +2660,18 @@ int vdfs4_mpage_writepage(struct page *page,
 		 */
 		unsigned offset = i_size & (PAGE_SIZE - 1);
 
-		if (page->index > end_index || !offset)
+		if (folio->index > end_index || !offset) {
+			need_invalidate = true;
 			goto confused;
-		zero_user_segment(page, offset, PAGE_SIZE);
+		}
+		folio_zero_segment(folio, offset, PAGE_SIZE);
 	}
 
 	/*
 	 * If it's the end of contiguous chunk, submit the BIO.
 	 */
 	if (bio && mpd->last_block_in_bio != boundary_block - 1)
-		bio = vdfs4_mpage_bio_submit(WRITE, bio);
+		bio = vdfs4_mpage_bio_submit(REQ_OP_WRITE, bio);
 
 
 alloc_new:
@@ -2363,12 +2680,13 @@ alloc_new:
 	if (boundary_block == 0)
 		VDFS4_BUG(sbi);
 	if (IS_ERR_OR_NULL(bio)) {
-		sector_t s_count = (sector_t)(bdev->bd_inode->i_size >>
+		sector_t s_count = (sector_t)(bdev_nr_bytes(bdev) >>
 							SECTOR_SIZE_SHIFT);
 		sector_t first_sector = (boundary_block << (blkbits - 9));
-		unsigned nr_vecs = BIO_MAX_PAGES;
+		unsigned nr_vecs = BIO_MAX_VECS;
+		unsigned s_nr_vecs = nr_vecs * SECTOR_PER_PAGE;
 
-		if (first_sector + BIO_MAX_PAGES * SECTOR_PER_PAGE > s_count)
+		if (first_sector + s_nr_vecs > s_count)
 			nr_vecs = (s_count - first_sector) / SECTOR_PER_PAGE;
 
 		if (nr_vecs > 0)
@@ -2381,8 +2699,8 @@ alloc_new:
 	/*
 	 * TODO: replace PAGE_SIZE with real user data size?
 	 */
-	if (bio_add_page(bio, page, PAGE_SIZE, 0) < (int)PAGE_SIZE) {
-		bio = vdfs4_mpage_bio_submit(WRITE, bio);
+	if (!bio_add_folio(bio, folio, PAGE_SIZE, 0)) {
+		bio = vdfs4_mpage_bio_submit(REQ_OP_WRITE, bio);
 		goto alloc_new;
 	}
 
@@ -2390,15 +2708,15 @@ alloc_new:
 	 * OK, we have our BIO, so we can now mark the buffers clean.  Make
 	 * sure to only clean buffers which we know we'll be writing.
 	 */
-	if (page_has_buffers(page)) {
-		struct buffer_head *head = page_buffers(page);
+	if (folio_buffers(folio)) {
+		struct buffer_head *head = folio_buffers(folio);
 
 		clear_buffer_dirty(head);
 	}
 
-	VDFS4_BUG_ON(PageWriteback(page), sbi);
-	set_page_writeback(page);
-	unlock_page(page);
+	VDFS4_BUG_ON(folio_test_writeback(folio), sbi);
+	folio_start_writeback(folio);
+	folio_unlock(folio);
 	mpd->last_block_in_bio = boundary_block;
 	goto out;
 
@@ -2406,15 +2724,28 @@ confused:
 	if (IS_ERR_OR_NULL(bio))
 		bio = NULL;
 	else
-		bio = vdfs4_mpage_bio_submit(WRITE, bio);
+		bio = vdfs4_mpage_bio_submit(REQ_OP_WRITE, bio);
 	if (buffer_mapped(bh))
 		if (bh->b_blocknr == 0)
 			VDFS4_BUG(sbi);
 
-	/*
-	 * vdfs4_writepage cannot perform delayed allocations
-	 */
-	err = block_write_full_page(page, vdfs4_get_block, wbc);
+	if (need_invalidate) {
+		/*
+		 * Call block_invalidate_folio() to clear buffer_head dirty
+		 * flag. The folio dirty flag was already cleared by
+		 * writeback_iter(). The dirty flags (bh & folio) will be
+		 * set in write_begin() again.
+		 */
+		block_invalidate_folio(folio, 0, PAGE_SIZE);
+		folio_unlock(folio);
+		err = 0;
+	} else {
+		/*
+		 * vdfs4_writepage cannot perform delayed allocations
+		 */
+		err = __block_write_full_folio(inode, folio, vdfs4_get_block,
+				wbc);
+	}
 
 	/*
 	 * The caller has a ref on the inode, so *mapping is stable

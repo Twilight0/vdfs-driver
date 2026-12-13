@@ -75,11 +75,8 @@ static int truncate_exttree(struct vdfs4_inode_info *inode_info,
 			ret = vdfs4_fsm_put_free_block(inode_info,
 					ext_off, ext_len, 0);
 			if (ret) {
-				VDFS4_ERR("can not free extent while "
-						"truncating exttree "
-						"ext_off = %llu "
-						"ext_len = %u, err = %d",
-						ext_off, ext_len, ret);
+				VDFS4_ERR("(%s) can not free extent while truncating exttree ext_off = %llu ext_len = %u, err = %d",
+					  get_sid_from_sbi(sbi), ext_off, ext_len, ret);
 				break;
 			}
 			fork->total_block_count -= ext_len;
@@ -96,11 +93,8 @@ static int truncate_exttree(struct vdfs4_inode_info *inode_info,
 			ret = vdfs4_fsm_put_free_block(inode_info,
 					ext_off + ext_len - delta, delta, 0);
 			if (ret) {
-				VDFS4_ERR("can not free part of extent while "
-						"truncating exttree "
-						"ext_off = %llu "
-						"ext_len = %u, err = %d",
-						ext_off, ext_len, ret);
+				VDFS4_ERR("(%s) can not free part of extent while truncating exttree ext_off = %llu ext_len = %u, err = %d",
+					  get_sid_from_sbi(sbi), ext_off, ext_len, ret);
 				break;
 			}
 

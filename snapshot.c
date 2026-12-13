@@ -64,6 +64,25 @@ static void insert_new_iblocks(struct vdfs4_sb_info *sbi, ino_t ino_n,
 static unsigned long free_blocks_in_bitmap(unsigned long *bitmap,
 		unsigned long size);
 static long meta_area_free_blocks(struct vdfs4_sb_info *sbi);
+static bool is_lackage_meta_free_blocks_to_use(struct vdfs4_sb_info *sbi,
+					       int threshold);
+
+static inline bool is_commit_required(struct vdfs4_sb_info *sbi)
+{
+	if (!sbi->free_blocks_count &&
+	    sbi->fsm_info && sbi->fsm_info->next_free_blocks) {
+		VDFS4_NOTICE("(%s) commit required by fsm ", sbi->sb->s_id);
+		return true;
+	}
+
+	if (is_lackage_meta_free_blocks_to_use(sbi, 5)) {
+		VDFS4_NOTICE("(%s) commit required by meta free block lackage",
+			     sbi->sb->s_id);
+		return true;
+	}
+
+	return false;
+}
 
 /**
  * @brief		Start transaction.
@@ -75,8 +94,7 @@ void vdfs4_start_transaction(struct vdfs4_sb_info *sbi)
 	int *transaction_count = (int *)&current->journal_info;
 
 	if (*transaction_count == 0) {
-		if (!sbi->free_blocks_count &&
-		    sbi->fsm_info && sbi->fsm_info->next_free_blocks)
+		if (is_commit_required(sbi))
 			flush_delayed_work(&sbi->delayed_commit);
 		VDFS4_DEBUG_MUTEX("transaction_lock down_read");
 		down_read(&sbi->snapshot_info->transaction_lock);
@@ -160,7 +178,7 @@ __u64 validate_base_table(struct vdfs4_sb_info *sbi,
 	}
 
 	if (checksum != checksum_on_sb) {
-#if defined(CONFIG_VDFS4_DEBUG_AUTHENTICATION)
+#if defined(CONFIG_VDFS4_DEBUG_AUTHENTICAION)
 		VDFS4_NOTICE("basetable crc is updated.(org_sb:%#x,org:%#x,calc:%#x)",
 			checksum_on_sb, checksum_on_basetable, checksum);
 #else
@@ -334,8 +352,11 @@ static int get_table_version(struct vdfs4_sb_info *sbi,
 		return ret;
 
 	page = alloc_page(GFP_NOFS | __GFP_ZERO);
-	if (!page)
+	if (!page) {
+		VDFS4_WARNING("(NOMEM)(%s) cannot alloc page for table version\n",
+			      get_sid_from_sbi(sbi));
 		return -ENOMEM;
+	}
 
 	ret = vdfs4_read_page(sbi->sb->s_bdev, page, start_sector, 8, 0);
 	if (ret)
@@ -405,23 +426,22 @@ read_basetable:
 	if ((table_version == 0) || (tables_size_in_bytes == 0))
 		return -EINVAL;
 
-	table = vdfs4_vmalloc((unsigned long int)(DIV_ROUND_UP(
+	table = vdfs4_vmalloc_for_dma((unsigned long int)(DIV_ROUND_UP(
 				tables_size_in_bytes,
 				(__u64)PAGE_SIZE) << PAGE_SHIFT));
 	if (!table)
 		return -ENOMEM;
 
 	ret = vdfs4_table_IO(sbi, table, tables_size_in_bytes,
-			READ | REQ_META | REQ_PRIO,	&table_start);
+			REQ_OP_READ | REQ_META | REQ_PRIO, &table_start);
 	if (ret) {
-		VDFS4_ERR("Failed to table IO.");
+		VDFS4_ERR("(%s) Failed to table IO.", get_sid_from_sbi(sbi));
 		vfree(table);
 		return ret;
 	}
 
 	checked = validate_base_table(sbi, table);
 	if (!checked) {
-		/* struct page *pg_null = NULL; *//* unused */
 		if (!opposite) {
 			/* try to use opposite base_table. */
 			opposite = 1;
@@ -434,8 +454,8 @@ read_basetable:
 			(unsigned long int)(DIV_ROUND_UP(tables_size_in_bytes,
 			(__u64)PAGE_SIZE) << PAGE_SHIFT));
 		vdfs4_record_err_dump_disk(sbi, VDFS4_DEBUG_ERR_BASETABLE_LOAD,
-			(uint32_t)table1_version,
-			(uint32_t)table2_version,
+			(unsigned int)table1_version,
+			(unsigned int)table2_version,
 			"fail load baseT", table, tables_size_in_bytes);
 		vfree(table);
 		return -EFAULT;
@@ -447,7 +467,7 @@ read_basetable:
 
 	ret = restore_exsb(sbi, table_version);
 	if (ret) {
-		VDFS4_ERR("Failed to restore exsb\n");
+		VDFS4_ERR("(%s) Failed to restore exsb\n", get_sid_from_sbi(sbi));
 		vfree(table);
 		return ret;
 	}
@@ -464,13 +484,13 @@ static int load_extended_table(struct vdfs4_sb_info *sbi, sector_t start)
 	struct vdfs4_snapshot_info *snapshot = sbi->snapshot_info;
 
 	if (!snapshot->extended_table) {
-		snapshot->extended_table = vdfs4_vmalloc(PAGE_SIZE);
+		snapshot->extended_table = vdfs4_vmalloc_for_dma(PAGE_SIZE);
 		if (!snapshot->extended_table)
 			return -ENOMEM;
 	}
 
 	return vdfs4_table_IO(sbi, snapshot->extended_table, PAGE_SIZE,
-			READ | REQ_META | REQ_PRIO,	&start);
+			REQ_OP_READ | REQ_META | REQ_PRIO, &start);
 }
 
 int vdfs4_build_snapshot_manager(struct vdfs4_sb_info *sbi)
@@ -651,9 +671,10 @@ static void move_iblock(struct vdfs4_sb_info *sbi, ino_t ino_n,
 	table_index = GET_TABLE_INDEX(sbi, ino_n, page_index);
 	VDFS4_BUG_ON(table_index > last_table_index, sbi);
 	ret = get_new_meta_iblock(sbi, ino_n, &new_position);
-	if (!ret)
+	if (!ret) {
 		bitmap_clear(next_snapshot_bitmap, (int)current_iblock, nr);
-	else {
+		snapshot->cow_blocks += nr;
+	} else {
 		/* There is not enough space to do standard Copy-On-Write.
 		Assign same block as current one and modify moved_iblock
 		bitmap to avoid checks in vdfs4_check_moved_iblocks(). */
@@ -673,7 +694,7 @@ static void update_extended_table(struct vdfs4_sb_info *sbi, ino_t ino_n,
 	struct vdfs4_snapshot_info *snapshot = sbi->snapshot_info;
 	struct vdfs4_extended_table *ext_table = snapshot->extended_table;
 	__u32 rec_count = le32_to_cpu(ext_table->records_count);
-	__u32 new_table_size;
+	unsigned long new_table_size;
 	struct vdfs4_extended_record *record;
 	__u64 table_index;
 
@@ -761,9 +782,9 @@ void vdfs4_check_moved_iblocks(struct vdfs4_sb_info *sbi, struct page **pages,
 
 	chunk_size = (is_tree(i_ino)) ? get_bnode_size_in_pages(sbi, i_ino) : 1;
 	do {
-		/* page->index must be exist in snapshot tables */
+		/* page_folio(page)->index must be exist in snapshot tables */
 		VDFS4_BUG_ON(vdfs4_get_meta_iblock(sbi, i_ino,
-				pages[count]->index, &meta_iblock), sbi);
+				page_folio(pages[count])->index, &meta_iblock), sbi);
 		/* page must be moved */
 		for (i = 0; i < chunk_size; i++) {
 			VDFS4_BUG_ON(!vdfs4_test_and_clear_bit((int)meta_iblock,
@@ -789,7 +810,7 @@ void vdfs4_add_chunk_bitmap(struct vdfs4_sb_info *sbi, struct page *page,
 
 	if (!(fsm_flags & VDFS4_FSM_ALLOC_METADATA))
 		down_write(&snapshot->tables_lock);
-	vdfs4_add_chunk_no_lock(sbi, i_ino, page->index);
+	vdfs4_add_chunk_no_lock(sbi, i_ino, page_folio(page)->index);
 	if (!(fsm_flags & VDFS4_FSM_ALLOC_METADATA))
 		up_write(&snapshot->tables_lock);
 }
@@ -812,7 +833,7 @@ void vdfs4_add_chunk_bnode(struct vdfs4_sb_info *sbi, struct page **pages)
 	for (count = 0; count < bnode_size_in_pages; count++)
 		set_page_dirty_lock(pages[count]);
 	down_write(&snapshot->tables_lock);
-	vdfs4_add_chunk_no_lock(sbi, i_ino, pages[0]->index);
+	vdfs4_add_chunk_no_lock(sbi, i_ino, page_folio(pages[0])->index);
 	up_write(&snapshot->tables_lock);
 }
 
@@ -1029,7 +1050,8 @@ int vdfs4_update_translation_tables(struct vdfs4_sb_info *sbi)
 retry_basetable_write:
 		ret = vdfs4_table_IO(sbi, (char *)table + PAGE_SIZE,
 			table_size - PAGE_SIZE,
-			REQ_PREFLUSH | REQ_FUA | REQ_META | REQ_PRIO, &s_iblock);
+			REQ_OP_WRITE | REQ_PREFLUSH | REQ_FUA | REQ_META | REQ_PRIO,
+			&s_iblock);
 		if (ret) {
 			if (--retry_count >= 0) {
 				VDFS4_WARNING("commit basetable failed. retry(%d)",
@@ -1042,7 +1064,7 @@ retry_basetable_write:
 
 retry_transtable_write:
 	ret = vdfs4_table_IO(sbi, table, PAGE_SIZE,
-			REQ_PREFLUSH | REQ_FUA | REQ_META | REQ_PRIO, &iblock);
+		REQ_OP_WRITE | REQ_PREFLUSH | REQ_FUA | REQ_META | REQ_PRIO, &iblock);
 	if (ret) {
 		if (--retry_count >= 0) {
 			VDFS4_WARNING("commit translation table failed. retry(%d)",
@@ -1075,11 +1097,12 @@ void vdfs4_update_bitmaps(struct vdfs4_sb_info *sbi)
 #endif
 	bitmap_zero(moved_iblock, nbits);
 	bitmap_copy(snapshot_bitmap, next_snapshot_bitmap, nbits);
+	snapshot->cow_blocks = 0;
 }
 
 static inline __u32 align_to_power_of_two(__u32 value)
 {
-	unsigned int pow2_align;
+	unsigned long pow2_align;
 
 	pow2_align = __fls(value);
 	if (value != (1 << pow2_align))
@@ -1095,9 +1118,9 @@ static __u32 get_minimal_meta_expand_step(struct vdfs4_sb_info *sbi)
 	 */
 	 /* This is kept for compatibility only, there is no such
 	 things as 'hlins tree' or small files bitmap anymore. */
-	__u32 minimal_expand_step = 2 * (3 * (1lu <<
+	__u32 minimal_expand_step = 2 * (3 * (1u <<
 		sbi->log_super_page_size) + 2 * sbi->block_size);
-	__u32 blocks_per_superpage = 1lu << (sbi->log_super_page_size -
+	__u32 blocks_per_superpage = 1u << (sbi->log_super_page_size -
 					sbi->log_block_size);
 
 	minimal_expand_step >>= sbi->log_block_size;
@@ -1115,7 +1138,7 @@ static __u32 get_minimal_meta_expand_step(struct vdfs4_sb_info *sbi)
  */
 static __u32 calculate_expand_step(struct vdfs4_sb_info *sbi)
 {
-	loff_t volume_size = sbi->sb->s_bdev->bd_inode->i_size;
+	loff_t volume_size = bdev_nr_bytes(sbi->sb->s_bdev);
 	__u32 minimal_expand_step = get_minimal_meta_expand_step(sbi);
 	__u32 expand_step;
 	char is_volume_small;
@@ -1266,7 +1289,7 @@ static int expand_translation_tables(struct vdfs4_sb_info *sbi, ino_t ino_n,
 	struct vdfs4_snapshot_info *snapshot = sbi->snapshot_info;
 	struct vdfs4_layout_sb *vdfs4_sb = sbi->raw_superblock;
 	__u32 meta_tbc = le32_to_cpu(vdfs4_sb->exsb.meta_tbc);
-	unsigned int bitmaps_length, old_bitmap_length;
+	size_t bitmaps_length, old_bitmap_length;
 	unsigned long *snapshot_bitmap = NULL, *moved_iblock = NULL,
 		*next_snapshot_bitmap = NULL;
 	unsigned long tables_in_pages;
@@ -1286,7 +1309,8 @@ static int expand_translation_tables(struct vdfs4_sb_info *sbi, ino_t ino_n,
 
 	if (((tables_size & (PAGE_SIZE - 1)) +
 			sizeof(struct vdfs4_base_table_record)) > PAGE_SIZE) {
-		void *new_table = vdfs4_vmalloc(tables_in_pages << PAGE_SHIFT);
+		void *new_table = vdfs4_vmalloc_for_dma(
+					tables_in_pages << PAGE_SHIFT);
 
 		if (!new_table)
 			return -ENOMEM;
@@ -1398,7 +1422,7 @@ static int expand_special_file(struct vdfs4_sb_info *sbi, ino_t ino_n,
 				of already existing ones has much higher chance to succeed
 				using standard Copy-on-Write technique.	*/
 				((free_blocks - (long)new_blocks_count) <
-						10*get_minimal_meta_expand_step(sbi)))
+						10L * get_minimal_meta_expand_step(sbi)))
 				return ret;
 			else if (!contig_avail)
 				return -ENOSPC;
@@ -1435,18 +1459,49 @@ static unsigned long free_blocks_in_bitmap(unsigned long *bitmap,
 static long meta_area_free_blocks(struct vdfs4_sb_info *sbi)
 {
 	struct vdfs4_layout_sb *vdfs_sb = sbi->raw_superblock;
-	long free_blocks = le32_to_cpu(vdfs_sb->exsb.meta_tbc);
-	int count;
-	__u64 last_table_index;
+	u32 free_blocks = le32_to_cpu(vdfs_sb->exsb.meta_tbc);
+	ino_t ino_n;
 
-	for (count = VDFS4_FSFILE; count <= VDFS4_LSFILE; count++) {
-		last_table_index = (__u64)VDFS4_LAST_TABLE_INDEX(sbi, count);
-		free_blocks -= (long)(1 << (sbi->log_blocks_in_page +
-				sbi->log_blocks_in_leb)) *
-				(long)(last_table_index + 1);
+	for (ino_n = VDFS4_FSFILE; ino_n <= VDFS4_LSFILE; ino_n++) {
+		u32 node_count, blocks_per_node;
+
+		if (is_tree(ino_n))
+			blocks_per_node = 1 << (sbi->log_blocks_in_page
+						+ sbi->log_blocks_in_leb);
+		else
+			blocks_per_node = 1 << sbi->log_blocks_in_page;
+
+		node_count = (u32)VDFS4_LAST_TABLE_INDEX(sbi, ino_n) + 1;
+		free_blocks -= blocks_per_node * node_count;
 	}
 
-	return free_blocks;
+	return (long)free_blocks;
+}
+
+static bool is_lackage_meta_free_blocks_to_use(struct vdfs4_sb_info *sbi,
+					       int threshold)
+{
+	struct vdfs4_snapshot_info *snapshot = sbi->snapshot_info;
+	unsigned long free_blocks, cow_blocks, free_to_use;
+	unsigned long threshold_in_blocks;
+
+	down_read(&snapshot->tables_lock);
+	free_blocks = meta_area_free_blocks(sbi);
+	cow_blocks = snapshot->cow_blocks;
+	up_read(&snapshot->tables_lock);
+
+	/* Checking abnormal case. It cannot determin shortage or not. */
+	if (unlikely(free_blocks < cow_blocks)) {
+		VDFS4_WARNING("(%s) Invalid cow blocks counting(%lu,%lu)",
+			      sbi->sb->s_id, free_blocks, cow_blocks);
+		return false;
+	}
+
+	free_to_use =  free_blocks - cow_blocks;
+	threshold_in_blocks = free_blocks / 100;
+	threshold_in_blocks *= threshold;
+
+	return (free_to_use < threshold_in_blocks) ? true : false;
 }
 
 int vdfs4_is_enospc(struct vdfs4_sb_info *sbi, int threshold)
@@ -1462,7 +1517,7 @@ int vdfs4_is_enospc(struct vdfs4_sb_info *sbi, int threshold)
 		return 1;
 
 	down_read(&snapshot->tables_lock);
-	ttb = le32_to_cpu(vdfs_sb->exsb.meta_tbc);
+	ttb = (long)le32_to_cpu(vdfs_sb->exsb.meta_tbc);
 
 	free_blocks = meta_area_free_blocks(sbi);
 	if (free_blocks > (ttb / 3)) {
@@ -1487,7 +1542,7 @@ int vdfs4_check_meta_space(struct vdfs4_sb_info *sbi)
 	int ret;
 
 	down_read(&snapshot->tables_lock);
-	ttb = le32_to_cpu(vdfs_sb->exsb.meta_tbc);
+	ttb = (long)le32_to_cpu(vdfs_sb->exsb.meta_tbc);
 	free_blocks = meta_area_free_blocks(sbi);
 	up_read(&snapshot->tables_lock);
 

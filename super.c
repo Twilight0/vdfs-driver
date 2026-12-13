@@ -27,11 +27,6 @@
 #include <linux/buffer_head.h>
 #include <linux/crc32.h>
 #include <linux/version.h>
-#if (LINUX_VERSION_CODE < KERNEL_VERSION(5,7,0))
-#include <linux/genhd.h>
-#else
-#include <linux/part_stat.h>
-#endif
 #include <linux/exportfs.h>
 #include <linux/vmalloc.h>
 #include <linux/writeback.h>
@@ -42,6 +37,7 @@
 #include <linux/blkdev.h>
 #include <linux/crypto.h>
 #include <linux/random.h>
+#include <linux/fs_context.h>
 
 #include "vdfs4_layout.h"
 #include "vdfs4.h"
@@ -58,8 +54,10 @@
 
 #define CREATE_TRACE_POINTS
 #include <trace/events/vdfs4.h>
+#include <trace/early.h>
 #include <linux/vdfs_trace.h>	/* FlashFS : vdfs-trace */
 #include "lock_trace.h"
+#include "iowait_debugger.h"
 
 static inline void vdfs4_check_layout(void)
 {
@@ -85,6 +83,11 @@ static inline void vdfs4_check_layout(void)
 	BUILD_BUG_ON(sizeof(struct vdfs4_catalog_hlink_record) != 1 * 8);
 	BUILD_BUG_ON(sizeof(struct vdfs4_comp_extent) != 2 * 8);
 	BUILD_BUG_ON(sizeof(struct vdfs4_comp_file_descr) != 5 * 8);
+
+	BUILD_BUG_ON(offsetof(struct vdfs4_raw_btree_head, version) !=
+		     offsetof(struct vdfs4_gen_node_descr, version));
+	BUILD_BUG_ON(sizeof_field(struct vdfs4_raw_btree_head, version) !=
+		     sizeof_field(struct vdfs4_gen_node_descr, version));
 }
 
 static struct lock_class_key catalog_tree_lock_key;
@@ -183,11 +186,6 @@ void vdfs4_init_inode(struct vdfs4_inode_info *inode)
 
 	inode->flags = 0;
 	inode->fbc = NULL;
-#ifdef CONFIG_VDFS4_SQUEEZE
-	inode->sci = NULL;
-	INIT_LIST_HEAD(&inode->to_read_list);
-	spin_lock_init(&inode->to_read_lock);
-#endif
 #ifdef CONFIG_VDFS4_TRACE
 	inode->write_size = 0;
 #endif
@@ -195,6 +193,92 @@ void vdfs4_init_inode(struct vdfs4_inode_info *inode)
 	INIT_LIST_HEAD(&inode->orphan_list);
 	inode->next_orphan_id = (u64)(-1);
 }
+
+#if defined(CONFIG_VDFS4_DEBUG) || defined(CONFIG_VDFS4_PERF)
+#define VDFS4_ICACHE_COUNTER_THRESHOLD (200000)
+#define VDFS4_ICACHE_DELAYED_MS_THRESHOLD (1000)
+#define VDFS4_ICACHE_DESTROYED_CNT_THRESHOLD (100000)
+#define VDFS4_ICACHE_LOGOUT_PERIOD_MS (100)
+static atomic_t vdfs4_icache_counter = ATOMIC_INIT(0);
+static atomic_t vdfs4_icache_destroyed_counter = ATOMIC_INIT(0);
+
+static inline void vdfs4_icache_counter_inc(struct super_block *sb)
+{
+	static int max_counter;
+	static u64 last_logout_ns;
+	u64 logout_delta_ms;
+	int counter = atomic_inc_return(&vdfs4_icache_counter);
+	struct task_struct *parent, *pparent;
+	char strbuf[128];
+
+	if (likely(counter < VDFS4_ICACHE_COUNTER_THRESHOLD))
+		return;
+
+	if (likely(counter < max_counter))
+		return;
+
+	logout_delta_ms = ktime_ms_delta(ktime_get_ns(), last_logout_ns);
+	if (logout_delta_ms < VDFS4_ICACHE_LOGOUT_PERIOD_MS)
+		return;
+
+	max_counter = counter;
+	last_logout_ns = ktime_get_ns();
+
+	rcu_read_lock();
+	parent = rcu_dereference(current->real_parent);
+	pparent = rcu_dereference(parent->real_parent);
+	snprintf(strbuf, sizeof(strbuf),
+		 "(%s):Too many icache cnt:%6d, cur:%5d(%s), p:%5d(%s), pp:%5d(%s)",
+		 get_sid_from_sbi(sb->s_fs_info), counter,
+		 current->tgid, current->comm, parent->tgid, parent->comm,
+		 pparent->tgid, pparent->comm);
+	rcu_read_unlock();
+
+	VDFS4_WARNING("%s", strbuf);
+}
+
+static inline void vdfs4_icache_destroy_counter_inc(
+					struct vdfs4_inode_info *inode_info)
+{
+	atomic_inc(&vdfs4_icache_destroyed_counter);
+	inode_info->destroyed_ns = ktime_get_ns();
+}
+
+static inline void vdfs4_icache_counter_dec(struct inode *inode)
+{
+	static u64 last_logout_ns;
+	struct vdfs4_inode_info *inode_info = VDFS4_I(inode);
+	u64 now_ns, delta_ms, logout_delta_ms;
+	int destroyed_counter;
+
+	atomic_dec(&vdfs4_icache_counter);
+	destroyed_counter = atomic_dec_return(&vdfs4_icache_destroyed_counter);
+
+	now_ns = ktime_get_ns();
+	delta_ms = ktime_ms_delta(now_ns, inode_info->destroyed_ns);
+
+	if (likely(delta_ms < VDFS4_ICACHE_DELAYED_MS_THRESHOLD) &&
+	    likely(destroyed_counter < VDFS4_ICACHE_DESTROYED_CNT_THRESHOLD))
+		return;
+
+	logout_delta_ms = ktime_ms_delta(now_ns, last_logout_ns);
+	if (likely(logout_delta_ms < VDFS4_ICACHE_LOGOUT_PERIOD_MS)
+	    && likely(destroyed_counter))
+		return;
+
+	last_logout_ns = now_ns;
+
+	VDFS4_WARNING("icache free is delayed(delayed:%5llums, icache cnt:%6d, destroyed:%6d)",
+		      delta_ms, atomic_read(&vdfs4_icache_counter),
+		      atomic_read(&vdfs4_icache_destroyed_counter));
+}
+#else
+static inline void vdfs4_icache_counter_inc(struct super_block *sb) {}
+static inline void vdfs4_icache_destroy_counter_inc(
+					struct vdfs4_inode_info *inode_info) {}
+static inline void vdfs4_icache_counter_dec(struct inode *inode) {}
+#endif
+
 /**
  * @brief			Method to allocate inode.
  * @param [in,out]	sb	Pointer to eMMCFS superblock
@@ -211,18 +295,17 @@ static struct inode *vdfs4_alloc_inode(struct super_block *sb)
 		return NULL;
 
 	vdfs4_init_inode(inode);
+	vdfs4_icache_counter_inc(sb);
 
 	return &inode->vfs_inode;
 }
 
-
-static void vdfs4_i_callback(struct rcu_head *head)
+static void vdfs4_free_inode(struct inode *inode)
 {
-	struct inode *inode = container_of(head, struct inode, i_rcu);
-	struct vdfs4_inode_info *inode_info = VDFS4_I(inode);
-
-	kmem_cache_free(vdfs4_inode_cachep, inode_info);
+	vdfs4_icache_counter_dec(inode);
+	kmem_cache_free(vdfs4_inode_cachep, VDFS4_I(inode));
 }
+
 /**
  * @brief			Method to destroy inode.
  * @param [in,out]	inode	Pointer to inode for destroy
@@ -234,13 +317,18 @@ static void vdfs4_destroy_inode(struct inode *inode)
 
 	trace_vdfs4_destroy_inode(inode);
 
-	kfree(inode_info->name);
-	kfree(inode_info->fbc);
 #ifdef CONFIG_VDFS4_SQUEEZE
-	kfree(inode_info->sci);
+	if (inode_info->fbc) {
+		kfree(inode_info->fbc->cext_rmap);
+		kfree(inode_info->fbc->cext_map);
+		kfree(inode_info->fbc->cext_etc);
+	}
 #endif
 
-	call_rcu(&inode->i_rcu, vdfs4_i_callback);
+	kfree(inode_info->name);
+	kfree(inode_info->fbc);
+
+	vdfs4_icache_destroy_counter_inc(inode_info);
 }
 
 /**
@@ -291,48 +379,52 @@ int vdfs4_sync_fs(struct super_block *sb, int wait)
 {
 	struct vdfs4_sb_info *sbi = sb->s_fs_info;
 	struct vdfs4_snapshot_info *si = sbi->snapshot_info;
+	int *transaction_count = (int *)&current->journal_info;
+	struct list_head *iter;
 	int ret = 0;
-
 	VT_PREPARE_PARAM(vt_data);
+
+	if (!wait)
+		return 0;
 
 	VT_SBOPS_START(vt_data, vdfs_trace_sb_sync_fs, sb, NULL, 0, 0);
 	trace_vdfs4_sync_fs_enter(sb, wait);
 
-	if (wait) {
-		int *transaction_count = (int *)&current->journal_info;
-		struct list_head *iter;
+	down_write(&si->transaction_lock);
+	(*transaction_count)++;
+	sync_inodes_sb(sb);
 
-		down_write(&si->transaction_lock);
-		(*transaction_count)++;
-		sync_inodes_sb(sb);
+	down_write(&si->writeback_lock);
 
-		down_write(&si->writeback_lock);
+	list_for_each(iter, &sbi->orphan_inodes) {
+		struct vdfs4_inode_info *inode_i = list_entry(iter,
+				struct vdfs4_inode_info, orphan_list);
+		struct inode *inode = &inode_i->vfs_inode;
+		struct address_space *mapping = inode->i_mapping;
 
-		list_for_each(iter, &sbi->orphan_inodes) {
-			struct vdfs4_inode_info *inode_i = list_entry(iter,
-					struct vdfs4_inode_info, orphan_list);
-			struct inode *inode = &inode_i->vfs_inode;
-			struct address_space *mapping = inode->i_mapping;
+		if (!(inode_state_read_once(inode) & (I_FREEING|I_WILL_FREE|I_NEW))
+		    && mapping->nrpages != 0)
+			continue;
 
-			if ((inode->i_state & (I_FREEING|I_WILL_FREE|I_NEW)) ||
-					(mapping->nrpages == 0))
-				if ((S_ISREG(inode->i_mode) ||
-					S_ISLNK(inode->i_mode)) &&
-					(inode_i->vfs_inode.i_ino != 1)) {
-					vdfs4_cattree_w_lock(sbi);
-			/* an error is handled in __vdfs4_write_inode */
-					__vdfs4_write_inode(sbi, inode);
-					vdfs4_cattree_w_unlock(sbi);
-				}
-		}
+		if (!S_ISREG(inode->i_mode) && !S_ISLNK(inode->i_mode))
+			continue;
 
-		ret = vdfs4_sync_metadata(sbi);
-		if (ret)
-			vdfs4_fatal_error(sbi, "metadata commit failed:%d", ret);
-		up_write(&si->writeback_lock);
-		(*transaction_count)--;
-		up_write(&si->transaction_lock);
+		if (inode_i->vfs_inode.i_ino == 1)
+			continue;
+
+		vdfs4_cattree_w_lock(sbi);
+		/* an error is handled in __vdfs4_write_inode */
+		__vdfs4_write_inode(sbi, inode);
+		vdfs4_cattree_w_unlock(sbi);
 	}
+
+	ret = vdfs4_sync_metadata(sbi);
+	if (ret)
+		vdfs4_fatal_error(sbi, VDFS4_DEBUG_ERR_META_COMMIT,
+				0, "metadata commit failed:%d", ret);
+	up_write(&si->writeback_lock);
+	(*transaction_count)--;
+	up_write(&si->transaction_lock);
 
 	trace_vdfs4_sync_fs_exit(sb, ret);
 	VT_FINISH(vt_data);
@@ -356,46 +448,54 @@ static void vdfs4_delayed_commit(struct work_struct *work)
 }
 
 #ifdef CONFIG_VDFS4_SQUEEZE_PROFILING
+
+#define BUF_SIZE 120
+
 static void vdfs4_delayed_prof_write(struct work_struct *work)
 {
 	struct vdfs4_sb_info *sbi = container_of(to_delayed_work(work),
 					struct vdfs4_sb_info,
 					prof_task);
 	struct super_block *sb = sbi->sb;
+	const char path[] = "/opt/prof.bin";
 
-	if (down_read_trylock(&sb->s_umount)) {
-		if (IS_ERR(sbi->prof_file)) {
-			const char path[] = "/prof.bin";
-
-			VDFS4_DEBUG_TMP("opening profiling file %s", path);
-
-			sbi->prof_file = filp_open((const char *)path, O_CREAT |
-					O_WRONLY | O_TRUNC, S_IRWXU);
-			if (IS_ERR(sbi->prof_file))
-				VDFS4_DEBUG_TMP("fail %p", sbi->prof_file);
-		}
-
-		if (!IS_ERR(sbi->prof_file)) {
-			loff_t pos;
-			ssize_t written;
-			struct vdfs4_prof_data prof_data;
-			u32 size;
-
-			do {
-				size = kfifo_out(&sbi->prof_fifo, &prof_data,
-							sizeof(prof_data));
-				if (size) {
-					pos = sbi->prof_file->f_path.dentry->d_inode->i_size;
-					written = kernel_write(sbi->prof_file, (char *)&prof_data,
-								size, &pos);
-					if (written < 0)
-						VDFS4_ERR("cannot write to file err:%zd", written);
-				}
-			} while (size);
-		}
-		up_read(&sb->s_umount);
+	if (IS_ERR(sbi->prof_file)) {
+		VDFS4_WARNING("opening profiling file %s", path);
+		sbi->prof_file = filp_open((const char *)path,
+				O_CREAT | O_WRONLY | O_TRUNC, S_IRWXU);
 	}
-	mod_delayed_work(system_wq, &sbi->prof_task, HZ);
+
+	if (!IS_ERR(sbi->prof_file)) {
+		loff_t pos;
+		ssize_t written;
+		struct vdfs4_prof_data prof_data;
+		u32 size;
+		char buf[BUF_SIZE];
+
+		do {
+			size = kfifo_out_locked(&sbi->prof_fifo, &prof_data,
+						sizeof(prof_data), &sbi->prof_lock);
+
+			snprintf(buf, BUF_SIZE - 1 , "%d %d\n",
+				prof_data.ino, prof_data.block);
+
+			if (strlen(buf)) {
+				pos = file_inode(sbi->prof_file)->i_size;
+				written = kernel_write(sbi->prof_file, (char *)&buf,
+							strlen(buf), &pos);
+				if (written < 0)
+					VDFS4_ERR("(%s) cannot write to file err:%zd",
+						  sb->s_id, written);
+			}
+		} while (size);
+
+		VDFS4_WARNING("!!!!!!!!!!!!!!!!!!! file %s written...!!!!!!!!!!!!!", path);
+	}
+	else {
+		VDFS4_WARNING("open fail %p", sbi->prof_file);
+	}
+
+	/* mod_delayed_work(system_wq, &sbi->prof_task, HZ); */
 }
 #endif
 
@@ -531,13 +631,11 @@ static int vdfs4_statfs(struct dentry *dentry, struct kstatfs *buf)
 	struct super_block	*sb = dentry->d_sb;
 	struct vdfs4_sb_info	*sbi = sb->s_fs_info;
 	struct vdfs4_layout_sb *l_sb = sbi->raw_superblock;
-	struct vdfs4_fsm_info	*fsm = sbi->fsm_info;
 
 	buf->f_type = (long) VDFS4_SB_SIGNATURE;
 	buf->f_bsize = (long int)sbi->block_size;
 	buf->f_blocks = sbi->volume_blocks_count;
-	buf->f_bavail = buf->f_bfree =
-		sbi->free_blocks_count + ((fsm) ? fsm->next_free_blocks : 0);
+	buf->f_bavail = buf->f_bfree = VDFS4_GET_FREE_BLOCKS_COUNT(sbi);
 	buf->f_files = sbi->files_count + sbi->folders_count + 0xfefefe;
 	memcpy((void *)&buf->f_fsid.val[0], l_sb->exsb.volume_uuid,
 			sizeof(int));
@@ -579,7 +677,7 @@ static void vdfs4_evict_inode(struct inode *inode)
 		goto no_delete;
 
 	if (VDFS4_I(inode)->record_type == VDFS4_CATALOG_UNPACK_INODE) {
-		inode->i_state = I_FREEING | I_CLEAR;
+		inode_state_assign_raw(inode, I_FREEING | I_CLEAR);
 		trace_vdfs4_evict_inode_exit(inode, 1);
 		VT_FINISH(vt_data);
 		return;
@@ -598,22 +696,19 @@ static void vdfs4_evict_inode(struct inode *inode)
 
 	error = vdfs4_xattrtree_remove_all(sbi->xattr_tree, inode->i_ino);
 	if (error) {
-		vdfs4_fatal_error(sbi,
-			"cannot clear xattrs for ino#%lu: %d",
+		vdfs4_fatal_error(sbi, VDFS4_DEBUG_ERR_INODE_EVICT,
+			inode->i_ino, "cannot clear xattrs for ino#%lu: %d",
 			inode->i_ino, error);
-		vdfs4_record_err_dump_disk(sbi, VDFS4_DEBUG_ERR_INODE_EVICT,
-			inode->i_ino, 0, "fail xattrs ino", NULL, 0);
 		goto out_trans;
 	}
 
 	if (S_ISREG(inode->i_mode) || S_ISLNK(inode->i_mode)) {
 		error = vdfs4_truncate_blocks(inode, 0);
 		if (error) {
-			vdfs4_fatal_error(sbi,
-					"cannot truncate ino#%lu blocks: %d",
-					inode->i_ino, error);
-			vdfs4_record_err_dump_disk(sbi, VDFS4_DEBUG_ERR_INODE_EVICT,
-					inode->i_ino, 0, "fail truncate ino", NULL, 0);
+			vdfs4_fatal_error(sbi, VDFS4_DEBUG_ERR_INODE_EVICT,
+				inode->i_ino,
+				"cannot truncate ino#%lu blocks: %d",
+				inode->i_ino, error);
 			goto out_trans;
 		}
 		inode->i_size = 0;
@@ -632,10 +727,10 @@ static void vdfs4_evict_inode(struct inode *inode)
 				strlen(VDFS4_I(inode)->name),
 				VDFS4_I(inode)->record_type);
 	if (error) {
-		vdfs4_fatal_error(sbi, "cannot remove inode ino#%lu: %d",
-				inode->i_ino, error);
-		vdfs4_record_err_dump_disk(sbi, VDFS4_DEBUG_ERR_INODE_EVICT,
-				inode->i_ino, 0, "fail cattree ino", NULL, 0);
+		vdfs4_fatal_error(sbi, VDFS4_DEBUG_ERR_INODE_EVICT,
+			inode->i_ino,
+			"cannot remove inode ino#%lu: %d",
+			inode->i_ino, error);
 		goto out_unlock;
 	}
 
@@ -668,6 +763,7 @@ no_delete:
  */
 static struct super_operations vdfs4_sops = {
 	.alloc_inode	= vdfs4_alloc_inode,
+	.free_inode	= vdfs4_free_inode,
 	.destroy_inode	= vdfs4_destroy_inode,
 	.write_inode	= vdfs4_write_inode,
 	.put_super	= vdfs4_put_super,
@@ -675,7 +771,6 @@ static struct super_operations vdfs4_sops = {
 	.freeze_fs	= vdfs4_freeze,
 	.statfs		= vdfs4_statfs,
 	.umount_begin	= vdfs4_umount_begin,
-	.remount_fs	= vdfs4_remount_fs,
 	.show_options	= vdfs4_show_options,
 	.evict_inode	= vdfs4_evict_inode,
 };
@@ -712,17 +807,17 @@ static int vdfs4_verify_sb(struct vdfs4_super_block *esb, char *str_sb_type,
 		}
 	}
 	if (!supported) {
-		VDFS4_ERR("Invalid mkfs layout version: %.4s,\n"
-			"driver uses %.4s version\n", esb->layout_version,
-			VDFS4_LAYOUT_VERSION);
+		VDFS4_ERR("(%s) Invalid mkfs layout version: %.4s,\ndriver uses %.4s version\n",
+			  get_sid_from_sbi(sbi), esb->layout_version,
+			  VDFS4_LAYOUT_VERSION);
 		return -EINVAL;
 	}
 
 	/* check crc32 */
 	checksum = crc32(0, esb, sizeof(*esb) - sizeof(esb->checksum));
 	if (esb->checksum != checksum) {
-		VDFS4_ERR("%s: bad checksum - 0x%x, must be 0x%x\n",
-				str_sb_type, esb->checksum, checksum);
+		VDFS4_ERR("(%s) %s: bad checksum - 0x%x, must be 0x%x\n",
+			  get_sid_from_sbi(sbi), str_sb_type, esb->checksum, checksum);
 		return -EINVAL;
 	}
 
@@ -735,17 +830,17 @@ static int vdfs4_verify_sb(struct vdfs4_super_block *esb, char *str_sb_type,
 		__u8 *hash_ptr = esb->sb_hash;
 
 		if (sign_length <= 0) {
-			VDFS4_ERR("Cannot check signature. Bad superblock"
-				" or unknown signature type %d", type);
-#ifndef CONFIG_VDFS4_DEBUG_AUTHENTICATION
+			VDFS4_ERR("(%s) Cannot check signature. Bad superblock or unknown signature type %d",
+				  get_sid_from_sbi(sbi), type);
+#ifndef CONFIG_VDFS4_DEBUG_AUTHENTICAION
 			return -EINVAL;
 #endif
 		}
 
 		if (!rsa_key) {
-			VDFS4_ERR("Cannot check signature."
-				" No matching public key found");
-#ifndef CONFIG_VDFS4_DEBUG_AUTHENTICATION
+			VDFS4_ERR("(%s) Cannot check signature. No matching public key found",
+				  get_sid_from_sbi(sbi));
+#ifndef CONFIG_VDFS4_DEBUG_AUTHENTICAION
 			return -EINVAL;
 #endif
 		}
@@ -758,8 +853,8 @@ static int vdfs4_verify_sb(struct vdfs4_super_block *esb, char *str_sb_type,
 		if (vdfs4_verify_superblock_rsa_signature(esb->hash_type, type,
 		(unsigned char *)esb, sizeof(*esb) - sizeof(esb->checksum)
 			- sign_length, hash_ptr, rsa_key)) {
-			VDFS4_ERR("bad superblock hash!!!");
-#ifndef	CONFIG_VDFS4_DEBUG_AUTHENTICATION
+			VDFS4_ERR("(%s) bad superblock hash!!!", get_sid_from_sbi(sbi));
+#ifndef	CONFIG_VDFS4_DEBUG_AUTHENTICAION
 			return -EINVAL;
 #endif
 		}
@@ -777,16 +872,17 @@ static int fill_runtime_superblock(struct vdfs4_super_block *esb,
 		struct super_block *sb)
 {
 	int ret = 0;
-	unsigned long blck_size;
+	unsigned int blck_size;
 	struct vdfs4_sb_info *sbi = sb->s_fs_info;
 
 	/* check total block count in SB */
 	VDFS4_NOTICE("volume mkfs version \"%s\"\n", esb->mkfs_version);
 
 	/* check if block size is supported and set it */
-	blck_size = (unsigned long)(1 << esb->log_block_size);
-	if (blck_size & (unsigned long)(~(512 | 1024 | 2048 | 4096))) {
-		VDFS4_ERR("unsupported block size (%lu)\n", blck_size);
+	blck_size = 1 << esb->log_block_size;
+	if (blck_size & ~(512 | 1024 | 2048 | 4096)) {
+		VDFS4_ERR("(%s) unsupported block size (%u)\n",
+			  get_sid_from_sbi(sbi), blck_size);
 		ret = -EINVAL;
 		goto err_exit;
 	}
@@ -807,7 +903,7 @@ static int fill_runtime_superblock(struct vdfs4_super_block *esb,
 
 	sbi->block_size = blck_size;
 	if (!sb_set_blocksize(sb, (int)sbi->block_size))
-		VDFS4_ERR("can't set block size\n");
+		VDFS4_ERR("(%s) can't set block size\n", get_sid_from_sbi(sbi));
 	sbi->block_size_shift = esb->log_block_size;
 	sbi->log_sectors_per_block = sbi->block_size_shift - SECTOR_SIZE_SHIFT;
 
@@ -815,8 +911,8 @@ static int fill_runtime_superblock(struct vdfs4_super_block *esb,
 
 	/* Check if superpage oredr is supported and set it */
 	if (esb->log_super_page_size < sbi->log_block_size) {
-		VDFS4_ERR("unsupported superpage order (%u)\n",
-				sbi->log_super_page_size);
+		VDFS4_ERR("(%s) unsupported superpage order (%u)\n",
+			  get_sid_from_sbi(sbi), sbi->log_super_page_size);
 		ret = -EINVAL;
 		goto err_exit;
 	}
@@ -888,14 +984,16 @@ void destroy_layout(struct vdfs4_sb_info *sbi)
 		ret = vdfs4_write_page(sbi, VDFS4_1ST_BASE, sbi->superblocks,
 				       0, SECTOR_TO_BYTE(2), 1);
 		if (ret) {
-			VDFS4_ERR("Failed to read first page from disk");
+			VDFS4_ERR("(%s) Failed to read first page from disk",
+				  get_sid_from_sbi(sbi));
 			goto err_exit;
 		}
 		set_page_writeback(sbi->superblocks);
 		ret = vdfs4_write_page(sbi, VDFS4_2ND_BASE, sbi->superblocks,
 				       0, SECTOR_TO_BYTE(2), 1);
 		if (ret)
-			VDFS4_ERR("Failed to read first page from disk");
+			VDFS4_ERR("(%s) Failed to read first page from disk",
+				  get_sid_from_sbi(sbi));
 err_exit:
 		unlock_page(sbi->superblocks);
 	}
@@ -931,24 +1029,29 @@ static void vdfs4_print_reformat_history(struct vdfs4_sb_info *sbi)
 	unlock_page(sbi->superblocks);
 }
 
-void vdfs4_fatal_error(struct vdfs4_sb_info *sbi, const char *fmt, ...)
+void vdfs4_fatal_error(struct vdfs4_sb_info *sbi, unsigned int err_type,
+		unsigned long i_ino, const char *fmt, ...)
 {
-	const char *device = sbi->sb->s_id;
+	const char *device = get_sid_from_sbi(sbi);
 	struct va_format vaf;
 	va_list args;
 
 	va_start(args, fmt);
 	vaf.fmt = fmt;
 	vaf.va = &args;
-	VDFS4_ERR("VDFS4(%s): error in %pf, %pV\n", device,
-			__builtin_return_address(0), &vaf);
+	VDFS4_ERR("(%s): error in %ps, %pV\n", device,
+		  __builtin_return_address(0), &vaf);
 	va_end(args);
+
+	if (err_type)
+		vdfs4_record_err_dump_disk(sbi, err_type, i_ino, 0,
+			fmt, NULL, 0);
 
 #ifdef CONFIG_VDFS4_PANIC_ON_ERROR
 	panic("VDFS4(%s): forced kernel panic after fatal error\n", device);
 #else
 	if (!(sbi->sb->s_flags & MS_RDONLY)) {
-		VDFS4_WARNING("VDFS4(%s): remount to read-only mode\n", device);
+		VDFS4_WARNING("(%s): remount to read-only mode\n", device);
 		sbi->sb->s_flags |= MS_RDONLY;
 	}
 #endif
@@ -969,8 +1072,11 @@ static int vdfs4_volume_check(struct super_block *sb)
 	struct vdfs4_sb_info *sbi = sb->s_fs_info;
 
 	superblocks = alloc_page(GFP_NOFS | __GFP_ZERO);
-	if (!superblocks)
+	if (!superblocks) {
+		VDFS4_WARNING("(NOMEM)(%s) cannot alloc page for volume check\n",
+			      get_sid_from_sbi(sbi));
 		return -ENOMEM;
+	}
 
 	lock_page(superblocks);
 	/* size of the VDFS4 superblock is fixed = 4K or 8 sectors */
@@ -1029,8 +1135,9 @@ static int vdfs4_sb_read(struct super_block *sb, int silent)
 
 	/* alloc page for superblock copy*/
 	superblocks_copy = alloc_page(GFP_NOFS | __GFP_ZERO);
-	if (IS_ERR(superblocks_copy)) {
-		VDFS4_ERR("Fail to alloc page for reading superblocks copy");
+	if (IS_ERR_OR_NULL(superblocks_copy)) {
+		VDFS4_WARNING("(NOMEM)(%s) cannot alloc page for super block\n",
+			      sb->s_id);
 		ret = -ENOMEM;
 		goto error_exit;
 	}
@@ -1055,7 +1162,7 @@ static int vdfs4_sb_read(struct super_block *sb, int silent)
 		sbi->rsa_key = create_rsa_key(pubkey_n_2048, pubkey_e,
 						VDFS4_RSA2048_SIGN_LEN, 3);
 		if (!sbi->rsa_key) {
-			VDFS4_ERR("can't create rsa key");
+			VDFS4_ERR("(%s) can't create rsa key", sb->s_id);
 			ret = -EINVAL;
 			goto err_superblock_copy_unmap;
 		}
@@ -1063,7 +1170,7 @@ static int vdfs4_sb_read(struct super_block *sb, int silent)
 		sbi->rsa_key_legacy = create_rsa_key(pubkey_n_1024, pubkey_e,
 						VDFS4_RSA1024_SIGN_LEN, 3);
 		if (!sbi->rsa_key_legacy) {
-			VDFS4_ERR("can't create legacy rsa key");
+			VDFS4_ERR("(%s) can't create legacy rsa key", sb->s_id);
 			ret = -EINVAL;
 			goto err_superblock_copy_unmap;
 		}
@@ -1128,6 +1235,11 @@ static int vdfs4_sb_read(struct super_block *sb, int silent)
 #ifdef CONFIG_VDFS4_AUTHENTICATION
 	if (check_signature)
 		set_sbi_flag(sbi, VOLUME_AUTH);
+	if (!check_signature && esb->read_only) {
+		VDFS4_WARNING("dncs cannot be used with ro image(%s)\n", sb->s_id);
+		ret = -EINVAL;
+		goto err_superblock_copy_unmap;
+	}
 #endif
 	if (esb->read_only)
 		sb->s_flags |= MS_RDONLY;
@@ -1173,7 +1285,7 @@ static int vdfs4_verify_exsb(struct vdfs4_sb_info *sbi,
 	}
 
 	if (checksum != sb->exsb_checksum) {
-#if defined(CONFIG_VDFS4_DEBUG_AUTHENTICATION)
+#if defined(CONFIG_VDFS4_DEBUG_AUTHENTICAION)
 		VDFS4_NOTICE("extended superblock crc is updated - (org_sb:0x%x,"
 			"org:%x,calc:%x)\n", sb->exsb_checksum, exsb->checksum, checksum);
 #else
@@ -1207,7 +1319,8 @@ static int vdfs4_extended_sb_read(struct super_block *sb)
 	check_exsb_copy = vdfs4_verify_exsb(sbi, exsb_copy);
 
 	if (check_exsb && check_exsb_copy) {
-		VDFS4_ERR("Extended superblocks are corrupted(%d,%d)", check_exsb, check_exsb_copy);
+		VDFS4_ERR("(%s) Extended superblocks are corrupted(%d,%d)",
+			  sb->s_id, check_exsb, check_exsb_copy);
 		VDFS4_MDUMP("dump exsb :",
 			    (void *)exsb, sizeof(*exsb));
 		VDFS4_MDUMP("dump exsb_copy :",
@@ -1240,14 +1353,9 @@ static int vdfs4_extended_sb_read(struct super_block *sb)
 		sbi->folders_count = le64_to_cpu(exsb->folders_count);
 
 		/* For write statistics */
-#if (LINUX_VERSION_CODE < KERNEL_VERSION(5,11,0))
-		if (sb->s_bdev->bd_part)
+		if (bdev_is_partition(sb->s_bdev))
 			sbi->sectors_written_start =
-				(u64)part_stat_read(sb->s_bdev->bd_part, sectors[1]);
-#else
-		sbi->sectors_written_start =
-			(u64)part_stat_read(sb->s_bdev, sectors[1]);
-#endif
+				(u64)part_stat_read(sb->s_bdev, sectors[1]);
 
 		sbi->kbytes_written =
 			le64_to_cpu(exsb->kbytes_written);
@@ -1269,13 +1377,11 @@ static int vdfs4_check_resize_volume(struct super_block *sb)
 	sbi->volume_blocks_count = le64_to_cpu(exsb->volume_blocks_count);
 
 	disk_blocks = (unsigned long long)
-			(sb->s_bdev->bd_inode->i_size >> sb->s_blocksize_bits);
+			(bdev_nr_bytes(sb->s_bdev) >> sb->s_blocksize_bits);
 
 	if (sbi->volume_blocks_count > disk_blocks) {
-		VDFS4_ERR("VDFS4(%s): filesystem bigger than disk:"
-				"%llu > %llu blocks", sb->s_id,
-				sbi->volume_blocks_count,
-				disk_blocks);
+		VDFS4_ERR("(%s): filesystem bigger than disk:%llu > %llu blocks",
+			  sb->s_id, sbi->volume_blocks_count, disk_blocks);
 		return -EFBIG;
 	}
 
@@ -1284,56 +1390,21 @@ static int vdfs4_check_resize_volume(struct super_block *sb)
 		return 0;
 
 	if (disk_blocks > le64_to_cpu(esb->maximum_blocks_count)) {
-		pr_notice("VDFS4(%s): disk bigger than filesystem maximum size:"
-				" %lld > %lld blocks, cannot use the rest\n",
-				sb->s_id, disk_blocks,
-				le64_to_cpu(esb->maximum_blocks_count));
+		VDFS4_NOTICE("VDFS4(%s): disk bigger than filesystem maximum size: %lld > %lld blocks, cannot use the rest\n",
+			     sb->s_id, disk_blocks,
+			     le64_to_cpu(esb->maximum_blocks_count));
 		disk_blocks = le64_to_cpu(esb->maximum_blocks_count);
 	}
 
 	if (sbi->volume_blocks_count < disk_blocks) {
-		pr_notice("VDFS4(%s): resize volume from %lld to %lld blocks\n",
-				sb->s_id, sbi->volume_blocks_count,
-				disk_blocks);
+		VDFS4_NOTICE("VDFS4(%s): resize volume from %lld to %lld blocks\n",
+			     sb->s_id, sbi->volume_blocks_count,
+			     disk_blocks);
 		sbi->volume_blocks_count = disk_blocks;
 		exsb->volume_blocks_count = cpu_to_le64(disk_blocks);
 	}
 
 	return 0;
-}
-
-static int get_hashtable_size(struct vdfs4_sb_info *sbi,
-		      sector_t iblock, __u64 *size) {
-
-	struct page *page;
-	struct vdfs4_meta_hashtable *table = NULL;
-	int ret = 0;
-	sector_t start_sector;
-
-	ret = vdfs4_get_table_sector(sbi, iblock, &start_sector);
-	if (ret)
-		return ret;
-
-	page = alloc_page(GFP_NOFS | __GFP_ZERO);
-	if (!page)
-		return -ENOMEM;
-
-	ret = vdfs4_read_page(sbi->sb->s_bdev, page, start_sector, 8, 0);
-	if (ret)
-		goto exit;
-
-	table = kmap_atomic(page);
-	if (!table) {
-		ret = -ENOMEM;
-		goto exit;
-	}
-	/* size of the meta hash table */
-	*size = le64_to_cpu(table->size);
-	kunmap_atomic(table);
-
-exit:
-	__free_page(page);
-	return ret;
 }
 
 /**
@@ -1348,69 +1419,96 @@ static int load_meta_hashtable(struct super_block *sb)
 	struct vdfs4_layout_sb *l_sb = sbi->raw_superblock;
 	struct vdfs4_super_block *esb = &l_sb->sb;
 	struct vdfs4_extended_super_block *exsb = &l_sb->exsb;
-	struct vdfs4_meta_hashtable *hashtable;
-	__u64 table_tbc, table_start;
-	__u64 hashtable_size_in_bytes;
-	__u32 on_disk_checksum, checksum;
-	int is_not_hashtable, ret;
+	struct vdfs4_meta_hashtable *hashtable = NULL;
+	__u32 orig_cksum, calc_cksum;
+	int is_not_hashtable, i;
+	sector_t mehs_start;
+	unsigned int mehs_page_cnt, mehs_sector_cnt;
+	int ret = 0;
+	struct page **pages = NULL;
 
-	sbi->raw_meta_hashtable = NULL;
-	table_tbc = le64_to_cpu(exsb->tables.length);
-	table_start = (sector_t)table_tbc >> 1;
+	/*
+	 * Only signed ro image has meta hashtable.
+	 */
+	if (!esb->read_only)
+		return 0;
 
-	/* Meta hashtable for R/O partition is placed in second base table */
-	ret = get_hashtable_size(sbi, table_start,
-				 &hashtable_size_in_bytes);
-	if (ret)
-		return ret;
+	if (!exsb->meta_hashtable_area.length) {
+		VDFS4_WARNING("Image(%s) is RO image. But no hashtable.",
+			      sb->s_id);
+		return 0;
+	}
 
-	hashtable = vdfs4_vmalloc((unsigned long int)(DIV_ROUND_UP(
-				   hashtable_size_in_bytes,
-				   (__u64)PAGE_SIZE) << PAGE_SHIFT));
-	if (!hashtable)
-		return -ENOMEM;
+	mehs_start = exsb->meta_hashtable_area.begin <<
+		(sbi->block_size_shift - SECTOR_SIZE_SHIFT);
+	mehs_sector_cnt = exsb->meta_hashtable_area.length <<
+		(sbi->block_size_shift - SECTOR_SIZE_SHIFT);
+	mehs_page_cnt = DIV_ROUND_UP(mehs_sector_cnt, SECTOR_PER_PAGE);
 
-	ret = vdfs4_table_IO(sbi, hashtable, hashtable_size_in_bytes,
-			     READ | REQ_META | REQ_PRIO, &table_start);
+	/* allocate memory for table data */
+	hashtable = vdfs4_vmalloc_for_dma(mehs_page_cnt << PAGE_SHIFT);
+	if (!hashtable) {
+		ret = -ENOMEM;
+		goto fail;
+	}
 
+	pages = kzalloc(sizeof(struct page*) * mehs_page_cnt, GFP_NOFS);
+	if (!pages) {
+		ret = -ENOMEM;
+		goto fail;
+	}
+
+	for (i = 0; i < mehs_page_cnt; i++) {
+		pages[i] = vmalloc_to_page((u8*)hashtable + (i << PAGE_SHIFT));
+		if (!pages[i]) {
+			ret = -ENOMEM;
+			goto fail;
+		}
+	}
+
+	ret = vdfs4_read_pages(sb->s_bdev, pages, mehs_start, mehs_page_cnt);
 	if (ret) {
-		VDFS4_WARNING("Failed to meta hash table IO.");
-		vfree(hashtable);
-		return ret;
+		ret = -EIO;
+		goto fail;
 	}
 
-	/* from superblock */
-	on_disk_checksum = esb->meta_hashtable_checksum;
-
-	is_not_hashtable = strncmp(hashtable->signature,
-				    VDFS4_META_HASHTABLE,
-				    sizeof(VDFS4_META_HASHTABLE) - 1);
-	/* signature not match */
+	/* Check signature */
+	is_not_hashtable = strncmp(hashtable->signature, VDFS4_META_HASHTABLE,
+				   sizeof(VDFS4_META_HASHTABLE) - 1);
 	if (is_not_hashtable) {
-		VDFS4_WARNING("wrong meta hashtable signature(%#x)",
-			  *(u32 *)hashtable->signature);
+		VDFS4_WARNING("wrong meta hashtable signature(0x%08X)",
+			      *(u32*)hashtable->signature);
+		ret = -EINVAL;
 		goto fail;
 	}
 
-	if (le32_to_cpu(hashtable->size) > 4096 * PAGE_SIZE) {
+	/* Check table size */
+	if (le32_to_cpu(hashtable->size) > (4096 * PAGE_SIZE)) {
 		VDFS4_WARNING("wrong hashtable size (%llx)", hashtable->size);
+		ret = -EINVAL;
 		goto fail;
 	}
 
-	checksum = crc32(0, hashtable, le32_to_cpu(hashtable->size));
-
-	if (checksum != on_disk_checksum) {
-		VDFS4_WARNING("meta hashtable crc mismatch.(org:%#x,calc:%#x)",
-			  on_disk_checksum, checksum);
+	/* Verification */
+	orig_cksum = esb->meta_hashtable_checksum;
+	calc_cksum = crc32(0, hashtable, le32_to_cpu(hashtable->size));
+	if (orig_cksum != calc_cksum) {
+		VDFS4_WARNING("meta hashtable crc mismatch.(orig:%#x,calc:%#x)",
+			      orig_cksum, calc_cksum);
+		ret = -EFAULT;
 		goto fail;
 	}
 
+	/* Set */
 	sbi->raw_meta_hashtable = hashtable;
 
-	return 0;
 fail:
-	vfree(hashtable);
-	return -EINVAL;
+	if (pages)
+		kfree(pages);
+	if (ret && hashtable)
+		vfree(hashtable);
+
+	return ret;
 }
 
 /**
@@ -1564,7 +1662,7 @@ static int vdfs4_fill_cat_tree(struct vdfs4_sb_info *sbi)
 
 err_put_inode:
 	iput(inode);
-	VDFS4_ERR("can not read catalog tree");
+	VDFS4_ERR("(%s) can not read catalog tree", get_sid_from_sbi(sbi));
 	kfree(cat_tree);
 	return err;
 }
@@ -1611,7 +1709,7 @@ static int vdfs4_fill_ext_tree(struct vdfs4_sb_info *sbi)
 
 err_put_inode:
 	iput(inode);
-	VDFS4_ERR("can not read extents overflow tree");
+	VDFS4_ERR("(%s) can not read extents overflow tree", get_sid_from_sbi(sbi));
 	kfree(ext_tree);
 	return err;
 }
@@ -1659,7 +1757,7 @@ static int vdsf_fill_xattr_tree(struct vdfs4_sb_info *sbi)
 
 err_put_inode:
 	iput(inode);
-	VDFS4_ERR("can not read extents overflow tree");
+	VDFS4_ERR("(%s) can not read extents overflow tree", get_sid_from_sbi(sbi));
 	kfree(xattr_tree);
 	return err;
 }
@@ -1832,7 +1930,7 @@ static ssize_t vdfs4_info(struct vdfs4_sb_info *sbi, char *buf)
 static ssize_t vdfs4_err_count(struct vdfs4_sb_info *sbi, char *buf)
 {
 	int rtn = 0;
-	uint32_t err_count = 0;
+	unsigned int err_count = 0;
 
 	if (!sbi)
 		return snprintf(buf, PAGE_SIZE, "%d", -EINVAL);
@@ -1844,12 +1942,10 @@ static ssize_t vdfs4_err_count(struct vdfs4_sb_info *sbi, char *buf)
 
 static ssize_t vdfs4_lifetime_write_kbytes(struct vdfs4_sb_info *sbi, char *buf)
 {
-#if (LINUX_VERSION_CODE < KERNEL_VERSION(5,11,0))
 	struct super_block *sb = sbi->sb;
 
-	if (!sb->s_bdev->bd_part)
+	if (!bdev_is_partition(sb->s_bdev))
 		return snprintf(buf, PAGE_SIZE, "0\n");
-#endif
 
 	return snprintf(buf, PAGE_SIZE, "%llu\n",
 			(unsigned long long)(sbi->kbytes_written +
@@ -1894,6 +1990,7 @@ static struct attribute *vdfs4_attrs[] = {
 	&vdfs4_attr_err_count.attr,
 	NULL,
 };
+ATTRIBUTE_GROUPS(vdfs4);
 static void vdfs4_sb_release(struct kobject *kobj)
 {
 	struct vdfs4_sb_info *sbi = container_of(kobj, struct vdfs4_sb_info,
@@ -1902,30 +1999,41 @@ static void vdfs4_sb_release(struct kobject *kobj)
 }
 static struct kobj_type vdfs4_ktype = {
 	.release = vdfs4_sb_release,
-	.default_attrs = vdfs4_attrs,
+	.default_groups = vdfs4_groups,
 	.sysfs_ops     = &vdfs4_attr_ops,
 };
 
 /*End Sys*/
 
+/*
+ * Per-mount-attempt context, see vdfs4_parse_monolithic() below for why
+ * this just wraps the raw legacy options string.
+ */
+struct vdfs4_fs_context {
+	char *options;
+};
+
 /**
  * @brief			Initialize the eMMCFS filesystem.
  * @param [in,out]	sb	The VFS superblock
- * @param [in,out]	data	FS private information
- * @param [in]		silent	Flag whether to print error message
+ * @param [in,out]	fc	The mount's fs_context (carries the raw
+ *				mount options string and proposed sb flags)
  * @remark			Reads super block and FS internal data
  *				structures for futher use.
  * @return			Return 0 on success, errno on failure
  */
-static int vdfs4_fill_super(struct super_block *sb, void *data, int silent)
+static int vdfs4_fill_super(struct super_block *sb, struct fs_context *fc)
 {
+	struct vdfs4_fs_context *vdfs4_fc = fc->fs_private;
+	void *data = vdfs4_fc->options;
+	int silent = fc->sb_flags & SB_SILENT;
 	int ret	= 0;
 	struct vdfs4_sb_info *sbi;
 	struct inode *root_inode;
-	char bdev_name[BDEVNAME_SIZE];
 	struct vdfs4_layout_sb *l_sb = NULL;
 	struct vdfs4_extended_super_block *exsb = NULL;
 	struct timespec64 ts;
+	u64 volume_blocks, free_blocks;
 
 #ifdef CONFIG_VDFS4_PRINT_MOUNT_TIME
 	unsigned long mount_start = jiffies;
@@ -1934,13 +2042,12 @@ static int vdfs4_fill_super(struct super_block *sb, void *data, int silent)
 		return -ENXIO;
 	if (!sb->s_bdev)
 		return -ENXIO;
-#if (LINUX_VERSION_CODE < KERNEL_VERSION(5,11,0))
-	if (!sb->s_bdev->bd_part)
+	if (!sb->s_bdev->bd_disk)
 		return -ENXIO;
-#endif
 
 	VDFS4_NOTICE("mount \"%s\" (%s)\n",
-		VDFS4_VERSION, bdevname(sb->s_bdev, bdev_name));
+		VDFS4_VERSION, sb->s_id);
+	trace_early_message("vdfs4 Mount - Start");
 
 	sbi = kzalloc(sizeof(*sbi), GFP_NOFS);
 	if (!sbi)
@@ -1973,7 +2080,7 @@ static int vdfs4_fill_super(struct super_block *sb, void *data, int silent)
 	ret = vdfs4_parse_options(sb, data);
 	if (ret) {
 		VDFS4_ERR("unable to parse mount options(%s,ret:%d)\n",
-					bdevname(sb->s_bdev, bdev_name), ret);
+					sb->s_id, ret);
 		ret = -EINVAL;
 		goto vdfs4_parse_options_error;
 	}
@@ -1981,21 +2088,25 @@ static int vdfs4_fill_super(struct super_block *sb, void *data, int silent)
 	ret = vdfs4_volume_check(sb);
 	if (ret) {
 		VDFS4_DEBUG_TMP("volume check error (%s,ret:%d)\n",
-					bdevname(sb->s_bdev, bdev_name), ret);
+					sb->s_id, ret);
 		goto not_vdfs4_volume;
 	}
 
 	ret = vdfs4_sb_read(sb, silent);
 	if (ret) {
-		VDFS4_ERR("sb read error (%s,ret:%d)\n",
-					bdevname(sb->s_bdev, bdev_name), ret);
+		if (ret == -ENOMEM)
+			VDFS4_WARNING("sb read error (%s,ret:%d)\n",
+				      sb->s_id, ret);
+		else
+			VDFS4_ERR("sb read error (%s,ret:%d)\n",
+				  sb->s_id, ret);
 		goto vdfs4_sb_read_error;
 	}
 
 	ret = vdfs4_extended_sb_read(sb);
 	if (ret) {
 		VDFS4_ERR("extended sb read error (%s,ret:%d)\n",
-					bdevname(sb->s_bdev, bdev_name), ret);
+					sb->s_id, ret);
 		goto vdfs4_extended_sb_read_error;
 	}
 
@@ -2006,14 +2117,14 @@ static int vdfs4_fill_super(struct super_block *sb, void *data, int silent)
 	ret = vdfs4_debugarea_check(sbi);
 	if (ret) {
 		VDFS4_ERR("debug area check error (%s,ret:%d)\n",
-					bdevname(sb->s_bdev, bdev_name), ret);
+					sb->s_id, ret);
 		goto vdfs4_extended_sb_read_error;
 	}
 
 	ret = vdfs4_check_resize_volume(sb);
 	if (ret) {
 		VDFS4_ERR("check resize volume error (%s,ret:%d)\n",
-					bdevname(sb->s_bdev, bdev_name), ret);
+					sb->s_id, ret);
 		goto vdfs4_extended_sb_read_error;
 	}
 
@@ -2032,11 +2143,13 @@ static int vdfs4_fill_super(struct super_block *sb, void *data, int silent)
 	if (!is_sbi_flag_set(sbi, DO_NOT_CHECK_SIGN)) {
 		ret = load_meta_hashtable(sb);
 		if (ret) {
-#if !defined(CONFIG_VDFS4_DEBUG_AUTHENTICATION)
-			VDFS4_ERR("meta hashtable read error (%s,ret:%d)\n",
-				  bdevname(sb->s_bdev, bdev_name), ret);
+			if (ret == -ENOMEM)
+				VDFS4_WARNING("meta hashtable read error (%s,ret:%d)\n",
+					      sb->s_id, ret);
+			else
+				VDFS4_ERR("meta hashtable read error (%s,ret:%d)\n",
+					  sb->s_id, ret);
 			goto vdfs4_extended_sb_read_error;
-#endif
 		}
 	}
 #else
@@ -2049,6 +2162,7 @@ static int vdfs4_fill_super(struct super_block *sb, void *data, int silent)
 
 	sb->s_op = &vdfs4_sops;
 	sb->s_export_op = &vdfs4_export_ops;
+	sb->s_xattr = vdfs4_xattr_handlers;
 
 #ifdef CONFIG_VDFS4_POSIX_ACL
 	sb->s_flags |= MS_POSIXACL;
@@ -2060,16 +2174,24 @@ static int vdfs4_fill_super(struct super_block *sb, void *data, int silent)
 	sbi->max_cattree_height = 5;
 	ret = vdfs4_build_snapshot_manager(sbi);
 	if (ret) {
-		VDFS4_ERR("snapshot build error (%s,ret:%d)\n",
-					bdevname(sb->s_bdev, bdev_name), ret);
+		if (ret == -ENOMEM)
+			VDFS4_WARNING("snapshot build error (%s,ret:%d)\n",
+				      sb->s_id, ret);
+		else
+			VDFS4_ERR("snapshot build error (%s,ret:%d)\n",
+				  sb->s_id, ret);
 		goto vdfs4_build_snapshot_manager_error;
 	}
 
 	if (!(VDFS4_IS_READONLY(sb))) {
 		ret = vdfs4_fsm_build_management(sb);
 		if (ret) {
-			VDFS4_ERR("fsm build error (%s,ret:%d)\n",
-						bdevname(sb->s_bdev, bdev_name), ret);
+			if (ret == -ENOMEM)
+				VDFS4_WARNING("fsm build error (%s,ret:%d)\n",
+					  sb->s_id, ret);
+			else
+				VDFS4_ERR("fsm build error (%s,ret:%d)\n",
+					  sb->s_id, ret);
 			goto vdfs4_fsm_create_error;
 		}
 	}
@@ -2077,21 +2199,21 @@ static int vdfs4_fill_super(struct super_block *sb, void *data, int silent)
 	ret = vdfs4_fill_ext_tree(sbi);
 	if (ret) {
 		VDFS4_ERR("ext tree fill error (%s,ret:%d)\n",
-					bdevname(sb->s_bdev, bdev_name), ret);
+					sb->s_id, ret);
 		goto vdfs4_fill_ext_tree_error;
 	}
 
 	ret = vdfs4_fill_cat_tree(sbi);
 	if (ret) {
 		VDFS4_ERR("cat tree fill error (%s,ret:%d)\n",
-					bdevname(sb->s_bdev, bdev_name), ret);
+					sb->s_id, ret);
 		goto vdfs4_fill_cat_tree_error;
 	}
 
 	ret = vdsf_fill_xattr_tree(sbi);
 	if (ret) {
 		VDFS4_ERR("xattr tree fill error (%s,ret:%d)\n",
-					bdevname(sb->s_bdev, bdev_name), ret);
+					sb->s_id, ret);
 		goto vdfs4_fill_xattr_tree_error;
 	}
 
@@ -2099,7 +2221,7 @@ static int vdfs4_fill_super(struct super_block *sb, void *data, int silent)
 		ret = build_free_inode_bitmap(sbi);
 		if (ret) {
 			VDFS4_ERR("inode bitmap build error (%s,ret:%d)\n",
-						bdevname(sb->s_bdev, bdev_name), ret);
+						sb->s_id, ret);
 			goto build_free_inode_bitmap_error;
 		}
 	}
@@ -2108,7 +2230,7 @@ static int vdfs4_fill_super(struct super_block *sb, void *data, int silent)
 	root_inode = vdfs4_get_root_inode(sbi->catalog_tree);
 	if (IS_ERR(root_inode)) {
 		VDFS4_ERR("failed to load root directory(%s)\n",
-					bdevname(sb->s_bdev, bdev_name));
+					sb->s_id);
 		ret = PTR_ERR(root_inode);
 		goto vdfs4_iget_err;
 	}
@@ -2116,7 +2238,7 @@ static int vdfs4_fill_super(struct super_block *sb, void *data, int silent)
 	sb->s_root = d_make_root(root_inode);
 	if (!sb->s_root) {
 		VDFS4_ERR("unable to get root inode(%s)\n",
-					bdevname(sb->s_bdev, bdev_name));
+					sb->s_id);
 		ret = -EINVAL;
 		goto d_alloc_root_err;
 	}
@@ -2145,7 +2267,7 @@ static int vdfs4_fill_super(struct super_block *sb, void *data, int silent)
 		ret = vdfs4_process_orphan_inodes(sbi);
 		if (ret) {
 			VDFS4_ERR("process orphan inodes error (%s,ret:%d)\n",
-				  bdevname(sb->s_bdev, bdev_name), ret);
+				  sb->s_id, ret);
 			destroy_layout(sbi);
 			goto process_orphan_inodes_error;
 		}
@@ -2162,18 +2284,17 @@ static int vdfs4_fill_super(struct super_block *sb, void *data, int silent)
 				   "%s", sb->s_id);
 	if (ret) {
 		VDFS4_ERR("kobject init/add error (%s,ret:%d)\n",
-					bdevname(sb->s_bdev, bdev_name), ret);
+					sb->s_id, ret);
 		goto process_orphan_inodes_error;
 	}
 
 	set_sbi_flag(sbi, IS_MOUNT_FINISHED);
 #ifdef CONFIG_VDFS4_SQUEEZE_PROFILING
-	if (!(VDFS4_IS_READONLY(sb)) &&
-		(!strncmp(sbi->sb->s_id,
-				CONFIG_VDFS4_SQUEEZE_PROFILING_PARTITION,
-				strlen(CONFIG_VDFS4_SQUEEZE_PROFILING_PARTITION)))) {
+	if ((!strncmp(sbi->sb->s_id,
+			CONFIG_VDFS4_SQUEEZE_PROFILING_PARTITION,
+			strlen(CONFIG_VDFS4_SQUEEZE_PROFILING_PARTITION)))) {
 			spin_lock_init(&sbi->prof_lock);
-			if (kfifo_alloc(&sbi->prof_fifo, 128*1024, GFP_KERNEL)) {
+			if (kfifo_alloc(&sbi->prof_fifo, 256 * 1024, GFP_KERNEL)) {
 				ret = -ENOMEM;
 				goto process_orphan_inodes_error;
 			}
@@ -2186,7 +2307,7 @@ static int vdfs4_fill_super(struct super_block *sb, void *data, int silent)
 
 		INIT_DELAYED_WORK(&sbi->prof_task,
 			  vdfs4_delayed_prof_write);
-		mod_delayed_work(system_wq, &sbi->prof_task, HZ);
+		mod_delayed_work(system_wq, &sbi->prof_task, 8 * HZ);
 	}
 #endif
 #ifdef CONFIG_VDFS4_PRINT_MOUNT_TIME
@@ -2197,10 +2318,17 @@ static int vdfs4_fill_super(struct super_block *sb, void *data, int silent)
 	}
 #endif
 
-	ktime_get_real_ts64(&ts);
+	ktime_get_boottime_ts64(&ts);
 	sbi->mount_time = ts.tv_sec;
 	atomic_set(&sbi->running_errcnt, 0);
-	VDFS4_NOTICE("mounted %s\n",  bdevname(sb->s_bdev, bdev_name));
+
+	volume_blocks = sbi->volume_blocks_count;
+	free_blocks = VDFS4_GET_FREE_BLOCKS_COUNT(sbi);
+	trace_early_message("vdfs4 Mount - Finish");
+	VDFS4_NOTICE("mounted %s (Size:%lluMiB, Avail:%lluMiB)\n",
+		     sb->s_id,
+		     volume_blocks >> (20 - sbi->block_size_shift),
+		     free_blocks >> (20 - sbi->block_size_shift));
 	return 0;
 
 	kobject_del(&sbi->s_kobj);
@@ -2258,25 +2386,77 @@ not_vdfs4_volume:
 }
 
 
-/**
- * @brief				Method to get the eMMCFS super block.
- * @param [in,out]	fs_type		Describes the eMMCFS file system
- * @param [in]		flags		Input flags
- * @param [in]		dev_name	Block device name
- * @param [in,out]	data		Private information
- * @param [in,out]	mnt		Mounted eMMCFS filesystem information
- * @return				Returns 0 on success, errno on failure
+/*
+ * Per-mount-attempt context. The legacy mount(2) API handed filesystems a
+ * single raw "-o ..." options string at fill_super() time; the fs_context
+ * API instead parses options up front and only calls get_tree() once
+ * everything is ready. vdfs4_parse_options() already does its own
+ * tokenising of that raw string, so rather than rewriting it onto the
+ * fs_parameter/.parse_param machinery, just hang on to a copy of the
+ * string here and hand it to vdfs4_parse_options() unchanged from
+ * vdfs4_fill_super().
  */
-static struct dentry *vdfs4_mount(struct file_system_type *fs_type, int flags,
-				const char *device_name, void *data)
+static int vdfs4_parse_monolithic(struct fs_context *fc, void *data)
 {
-	struct dentry *ret;
+	struct vdfs4_fs_context *vdfs4_fc = fc->fs_private;
+	char *options;
+
+	if (!data)
+		return 0;
+
+	options = kstrdup(data, GFP_KERNEL);
+	if (!options)
+		return -ENOMEM;
+
+	kfree(vdfs4_fc->options);
+	vdfs4_fc->options = options;
+	return 0;
+}
+
+static int vdfs4_get_tree(struct fs_context *fc)
+{
+	int ret;
 
 	VT_PREPARE_PARAM(vt_data);
-	VT_FSTYPE_START(vt_data, vdfs_trace_fstype_mount, (char *)device_name);
-	ret = mount_bdev(fs_type, flags, device_name, data, vdfs4_fill_super);
+	VT_FSTYPE_START(vt_data, vdfs_trace_fstype_mount, (char *)fc->source);
+	ret = get_tree_bdev(fc, vdfs4_fill_super);
 	VT_FINISH(vt_data);
 	return ret;
+}
+
+static int vdfs4_reconfigure(struct fs_context *fc)
+{
+	return vdfs4_remount_fs(fc->root->d_sb, (int *)&fc->sb_flags, NULL);
+}
+
+static void vdfs4_fc_free(struct fs_context *fc)
+{
+	struct vdfs4_fs_context *vdfs4_fc = fc->fs_private;
+
+	if (vdfs4_fc) {
+		kfree(vdfs4_fc->options);
+		kfree(vdfs4_fc);
+	}
+}
+
+static const struct fs_context_operations vdfs4_context_ops = {
+	.parse_monolithic	= vdfs4_parse_monolithic,
+	.get_tree		= vdfs4_get_tree,
+	.reconfigure		= vdfs4_reconfigure,
+	.free			= vdfs4_fc_free,
+};
+
+static int vdfs4_init_fs_context(struct fs_context *fc)
+{
+	struct vdfs4_fs_context *vdfs4_fc = kzalloc(sizeof(*vdfs4_fc),
+			GFP_KERNEL);
+
+	if (!vdfs4_fc)
+		return -ENOMEM;
+
+	fc->fs_private = vdfs4_fc;
+	fc->ops = &vdfs4_context_ops;
+	return 0;
 }
 
 static void vdfs4_kill_block_super(struct super_block *sb)
@@ -2290,7 +2470,7 @@ static void vdfs4_kill_block_super(struct super_block *sb)
 static struct file_system_type vdfs4_fs_type = {
 	.owner		= THIS_MODULE,
 	.name		= VDFS4_NAME,
-	.mount		= vdfs4_mount,
+	.init_fs_context = vdfs4_init_fs_context,
 	.kill_sb	= vdfs4_kill_block_super,
 	.fs_flags	= FS_REQUIRES_DEV,
 };
@@ -2319,9 +2499,12 @@ static int __init init_vdfs4_fs(void)
 
 	vdfs4_check_layout();
 
-	vdfs4_inode_cachep = kmem_cache_create("vdfs4_icache",
-				sizeof(struct vdfs4_inode_info), 0,
-				SLAB_HWCACHE_ALIGN, vdfs4_init_inode_once);
+	vdfs4_inode_cachep = kmem_cache_create_usercopy("vdfs4_icache",
+			sizeof(struct vdfs4_inode_info), 0,
+			SLAB_HWCACHE_ALIGN,
+			offsetof(struct vdfs4_inode_info, inline_data),
+			sizeof_field(struct vdfs4_inode_info, inline_data),
+			vdfs4_init_inode_once);
 	if (!vdfs4_inode_cachep) {
 		VDFS4_ERR("failed to initialise inode cache\n");
 		return -ENOMEM;
@@ -2336,9 +2519,12 @@ static int __init init_vdfs4_fs(void)
 		goto fail_create_exttree_cache;
 
 	ret = vdfs4_fsm_cache_init();
-
 	if (ret)
 		goto fail_create_fsm_cache;
+
+	ret = vdfs4_sw_decomp_vm_init();
+	if (ret)
+		goto fail_create_sw_decomp_vm;
 
 	vdfs4_kset = kset_create_and_add("vdfs4", NULL, fs_kobj);
 	if (!vdfs4_kset) {
@@ -2350,10 +2536,18 @@ static int __init init_vdfs4_fs(void)
 	if (ret)
 		goto failed_register_fs;
 
+	ret = vdfs4_iowait_debugger_init();
+	if (ret)
+		goto failed_iowait_debugger;
+
 	return 0;
 
+failed_iowait_debugger:
+	vdfs4_iowait_debugger_destroy();
 failed_register_fs:
 	kset_unregister(vdfs4_kset);
+fail_create_sw_decomp_vm:
+	vdfs4_sw_decomp_vm_destroy();
 fail_create_kset:
 	vdfs4_fsm_cache_destroy();
 fail_create_fsm_cache:
@@ -2371,12 +2565,14 @@ fail_create_btree_cache:
  */
 static void __exit exit_vdfs4_fs(void)
 {
+	vdfs4_sw_decomp_vm_destroy();
 	vdfs4_fsm_cache_destroy();
 	unregister_filesystem(&vdfs4_fs_type);
 	kmem_cache_destroy(vdfs4_inode_cachep);
 	vdfs4_exttree_cache_destroy();
 	vdfs4_destroy_btree_caches();
 	kset_unregister(vdfs4_kset);
+	vdfs4_iowait_debugger_destroy();
 }
 
 module_init(init_vdfs4_fs)
